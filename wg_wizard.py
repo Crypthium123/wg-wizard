@@ -41,7 +41,6 @@ Commandes directes :
 from __future__ import annotations
 
 import argparse
-import base64
 import http.server
 import secrets
 import random
@@ -56,6 +55,7 @@ import sys
 import tarfile
 import time
 import unicodedata
+import urllib.error
 import urllib.request
 from collections import Counter, deque
 from datetime import datetime
@@ -1975,12 +1975,13 @@ def cmd_uninstall() -> None:
 # --------------------------------------------------------------------------
 
 
-def _rfc2047(text: str) -> str:
-    return "=?UTF-8?B?" + base64.b64encode(text.encode()).decode() + "?="
+LAST_ALERT_ERROR = ""
 
 
 def send_alert(title: str, message: str, url: str | None = None) -> bool:
     """Envoie une alerte si les notifications sont configurées. Ne lève jamais d'erreur."""
+    global LAST_ALERT_ERROR
+    LAST_ALERT_ERROR = ""
     if DRY_RUN:
         return False
     if url is None:
@@ -1995,13 +1996,18 @@ def send_alert(title: str, message: str, url: str | None = None) -> bool:
             body = json.dumps({"username": "wg-wizard", "content": f"**{title}**\n{message}"}).encode()
             req = urllib.request.Request(url, data=body, headers={
                 "Content-Type": "application/json", "User-Agent": f"wg-wizard/{VERSION}"})
-        else:
-            req = urllib.request.Request(url, data=message.encode(), headers={
-                "Title": _rfc2047(title), "Tags": "shield", "User-Agent": f"wg-wizard/{VERSION}"})
-        with urllib.request.urlopen(req, timeout=6) as resp:
+        else:  # ntfy : publication JSON sur la racine du serveur (titre et emojis en UTF-8 sans souci)
+            base, _, topic = url.rstrip("/").rpartition("/")
+            body = json.dumps({"topic": topic, "title": title, "message": message, "tags": ["shield"]}).encode()
+            req = urllib.request.Request(base + "/", data=body, headers={
+                "Content-Type": "application/json", "User-Agent": f"wg-wizard/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
             return 200 <= resp.status < 300
-    except Exception:
-        return False
+    except urllib.error.HTTPError as exc:
+        LAST_ALERT_ERROR = f"le serveur a répondu {exc.code} {exc.reason}"
+    except Exception as exc:
+        LAST_ALERT_ERROR = str(exc)
+    return False
 
 
 def cmd_notify(action: str | None = None, value: str | None = None) -> None:
@@ -2050,10 +2056,16 @@ def cmd_notify(action: str | None = None, value: str | None = None) -> None:
     elif action == "test":
         if not current:
             raise WizardError("Aucune alerte configurée.")
+        if "discord" not in current:
+            info(f"Sujet ntfy : {_c('1;37', current.rpartition('/')[2])}  (majuscules comprises)")
         if send_alert("🔔 Test wg-wizard", f"Tout fonctionne · {datetime.now():%d/%m %H:%M}"):
-            ok("Alerte envoyée : regarde ton téléphone / Discord.")
+            ok("Alerte acceptée par le service.")
+            if "discord" not in current:
+                info(f"Rien sur le téléphone ? Ouvre {current} dans un navigateur :")
+                info("si le message y est, le souci vient de l'abonnement ou des réglages de l'iPhone.")
         else:
-            ko("Échec de l'envoi (pas d'accès Internet ou URL invalide).")
+            ko(f"Échec de l'envoi : {LAST_ALERT_ERROR or 'raison inconnue'}")
+            info("Vérifie l'accès Internet du serveur : curl -I https://ntfy.sh")
     elif action == "off":
         meta.pop("NOTIFY_URL", None)
         save_meta(meta)

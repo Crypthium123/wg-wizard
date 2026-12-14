@@ -45,7 +45,7 @@ sudo wg-wizard
 | Pause / reprise | `toggle NOM` | Couper un appareil sans perdre son profil |
 | Renommer | `rename NOM NOUVEAU` | Sans reconnexion |
 | Changer d'adresse | `endpoint ADRESSE` | Met à jour tous les profils si l'IP du serveur change |
-| Test de débit | `speedtest` | Latence, téléchargement et envoi du serveur (Cloudflare) |
+| Test de débit | `speedtest` | Latence et débit de téléchargement du serveur, via les fichiers de test publics d'OVH ou de Hetzner |
 | Fiche serveur | `info` | Système, noyau, uptime, charge, mémoire, disque, état du VPN et du bouclier |
 | Journal | `logs` | Journal du service et état brut de `wg show` |
 

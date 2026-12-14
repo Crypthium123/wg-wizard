@@ -1624,46 +1624,60 @@ def cmd_unban(ip: str | None = None) -> None:
     ok(f"{ip} débloquée.")
 
 
+# Fichiers publiés par les hébergeurs précisément pour tester son débit
+SPEED_SERVERS = [
+    ("OVH (France)", "https://proof.ovh.net/files/100Mb.dat"),
+    ("Hetzner (Allemagne)", "https://fsn1-speed.hetzner.com/100MB.bin"),
+]
+
+
+def _speed_request(url: str, method: str = "GET") -> urllib.request.Request:
+    return urllib.request.Request(url, method=method, headers={"User-Agent": f"wg-wizard/{VERSION}"})
+
+
+def _short(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"refusé ({exc.code})"
+    return str(getattr(exc, "reason", exc))[:80]
+
+
 def cmd_speedtest() -> None:
-    """Mesure le débit Internet du serveur (le maximum que le VPN peut offrir)."""
-    step("Test de débit du serveur (via Cloudflare)")
+    """Mesure le débit de téléchargement du serveur (le maximum que le VPN peut offrir)."""
+    step("Test de débit du serveur")
     if DRY_RUN:
-        print(_c("2", "  [simulation] téléchargement de 25 Mo et envoi de 10 Mo"))
+        print(_c("2", "  [simulation] latence et téléchargement de 25 Mo depuis un serveur de test public"))
         return
-    base = "https://speed.cloudflare.com"
-    try:
-        pings = []
-        for _ in range(4):
-            start = time.time()
-            with urllib.request.urlopen(f"{base}/__down?bytes=0", timeout=5) as resp:
-                resp.read()
-            pings.append((time.time() - start) * 1000)
-        ok(f"Latence : {min(pings):.0f} ms")
-
-        size, got = 25_000_000, 0
-        start = time.time()
-        with urllib.request.urlopen(f"{base}/__down?bytes={size}", timeout=30) as resp:
-            while True:
-                chunk = resp.read(262144)
-                if not chunk:
-                    break
-                got += len(chunk)
-                rate = got / max(time.time() - start, 0.001)
-                sys.stdout.write(f"\r  [*] Téléchargement {bar(got / size * 100, 24)} {human_rate(rate):>12}")
-                sys.stdout.flush()
-        print()
-        ok(f"Téléchargement : {human_rate(got / (time.time() - start))}")
-
-        payload = os.urandom(10_000_000)
-        start = time.time()
-        req = urllib.request.Request(f"{base}/__up", data=payload, method="POST",
-                                     headers={"Content-Type": "application/octet-stream"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            resp.read()
-        ok(f"Envoi          : {human_rate(len(payload) / (time.time() - start))}")
-    except Exception as exc:
-        raise WizardError(f"Test impossible : {exc}")
-    info(_c("2", "Ton VPN ne pourra pas aller plus vite que ça (moins ~5 % de chiffrement)."))
+    limit = 25_000_000
+    for name, url in SPEED_SERVERS:
+        try:
+            pings = []
+            for _ in range(3):
+                start = time.time()
+                with urllib.request.urlopen(_speed_request(url, "HEAD"), timeout=5):
+                    pass
+                pings.append((time.time() - start) * 1000)
+            got, start = 0, time.time()
+            with urllib.request.urlopen(_speed_request(url), timeout=30) as resp:
+                while got < limit:
+                    chunk = resp.read(min(262144, limit - got))
+                    if not chunk:
+                        break
+                    got += len(chunk)
+                    rate = got / max(time.time() - start, 0.001)
+                    sys.stdout.write(f"\r  [*] Téléchargement {bar(got / limit * 100, 24)} {human_rate(rate):>12}")
+                    sys.stdout.flush()
+            print()
+            if got < 1_000_000:
+                raise WizardError("réponse trop courte")
+            ok(f"Serveur de test : {name}")
+            ok(f"Latence         : {min(pings):.0f} ms")
+            ok(f"Téléchargement  : {human_rate(got / max(time.time() - start, 0.001))}")
+            info(_c("2", "Ton VPN ne pourra pas aller plus vite que ça (moins ~5 % de chiffrement)."))
+            return
+        except Exception as exc:
+            print()
+            warn(f"{name} : {_short(exc)}, essai du serveur suivant...")
+    raise WizardError("Aucun serveur de test joignable : vérifie l'accès Internet du serveur.")
 
 
 def cmd_logs() -> None:

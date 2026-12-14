@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-wg-wizard 3 : ton VPN WireGuard en une commande, sans rien connaître à Linux.
+wg-wizard 4 : ton VPN WireGuard en une commande, sans rien connaître à Linux.
 
 Cible : serveur Debian / Ubuntu (apt). Aucune dépendance Python externe.
 
@@ -24,6 +24,12 @@ Commandes directes :
     wg-wizard speedtest                  débit du serveur
     wg-wizard info / logs                fiche du serveur / journal du VPN
     wg-wizard endpoint ADRESSE           changer l'adresse publique des profils
+    wg-wizard stats / quota NOM 50       consommation jour par jour / quota mensuel (Go)
+    wg-wizard notify                     alertes sur ton téléphone (ntfy) ou Discord
+    wg-wizard web                        tableau de bord web privé (via tunnel SSH)
+    wg-wizard isolate on|off             empêcher les appareils de se voir entre eux
+    wg-wizard export                     déménager le VPN sur un autre serveur
+    wg-wizard mtu                        trouver la taille de paquet idéale
     wg-wizard doctor [--fix]             diagnostic et réparation automatique
     wg-wizard harden                     protection renforcée (Fail2ban, mises à jour auto)
     wg-wizard backup / restore           sauvegarder / restaurer
@@ -35,6 +41,9 @@ Commandes directes :
 from __future__ import annotations
 
 import argparse
+import base64
+import http.server
+import secrets
 import random
 import ipaddress
 import json
@@ -52,7 +61,7 @@ from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 
 # --------------------------------------------------------------------------
 # Constantes
@@ -73,7 +82,9 @@ SYSCTL_FILE = Path("/etc/sysctl.d/99-wg-wizard.conf")
 FAIL2BAN_JAIL = Path("/etc/fail2ban/jail.d/wg-wizard.local")
 AUTO_UPGRADES = Path("/etc/apt/apt.conf.d/20auto-upgrades")
 SYSTEMD_DIR = Path("/etc/systemd/system")
-EXPIRE_UNIT = "wg-wizard-expire"
+EXPIRE_UNIT = "wg-wizard-expire"   # ancienne minuterie (v3), remplacée par l'agent
+AGENT_UNIT = "wg-wizard-agent"
+STATE_FILE = WG_DIR / "wg-wizard-state.json"
 
 SUBNET = ipaddress.ip_network("10.8.0.0/24")
 SERVER_IP = "10.8.0.1"
@@ -99,6 +110,7 @@ PEER_RE = re.compile(
 )
 OFF = "#~ "  # préfixe des lignes d'un appareil en pause (ignorées par WireGuard)
 EXPIRE_RE = re.compile(r"^# EXPIRE (\d+)$", re.M)
+QUOTA_RE = re.compile(r"^# QUOTA (\d+)$", re.M)
 
 DRY_RUN = False
 
@@ -576,12 +588,14 @@ def parse_peers(conf: str) -> list[dict]:
         pub = re.search(r"PublicKey = (\S+)", body)
         addr = re.search(r"AllowedIPs = ([\d.]+)/32", body)
         exp = EXPIRE_RE.search(body)
+        quota = QUOTA_RE.search(body)
         peers.append({
             "name": m.group("name"),
             "pubkey": pub.group(1) if pub else "",
             "ip": addr.group(1) if addr else "",
             "enabled": enabled,
             "expire": int(exp.group(1)) if exp else None,
+            "quota": int(quota.group(1)) if quota else None,
         })
     return peers
 
@@ -606,12 +620,19 @@ def remove_block(conf: str, name: str) -> str:
     return _block_re(name).sub("", conf, count=1)
 
 
-def clear_expire(conf: str, name: str) -> str:
+def set_tag(conf: str, name: str, tag: str, value: int | None) -> str:
+    """Ajoute / remplace / retire une étiquette « # TAG valeur » dans le bloc d'un appareil."""
     def repl(m):
         lines = [line for line in m.group(1).splitlines()
-                 if not re.match(rf"^({re.escape(OFF)})?# EXPIRE \d+$", line)]
+                 if not re.match(rf"^({re.escape(OFF)})?# {tag} \d+$", line)]
+        if value is not None:
+            lines.insert(0, f"# {tag} {value}")
         return f"# BEGIN client {name}\n" + "\n".join(lines) + f"\n# END client {name}\n\n"
     return _block_re(name).sub(repl, conf, count=1)
+
+
+def clear_expire(conf: str, name: str) -> str:
+    return set_tag(conf, name, "EXPIRE", None)
 
 
 def rename_block(conf: str, old: str, new: str) -> str:
@@ -658,7 +679,7 @@ def next_free_ip(used: list[str]) -> str:
     raise WizardError("Plus aucune adresse libre dans 10.8.0.0/24 (253 appareils maximum).")
 
 
-def render_server_conf(private_key: str, port: int, wan: str) -> str:
+def render_server_conf(private_key: str, port: int, wan: str, isolate: bool = False) -> str:
     up = (
         f"iptables -I FORWARD 1 -i {IFACE} -j ACCEPT; "
         f"iptables -I FORWARD 1 -o {IFACE} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; "
@@ -669,6 +690,9 @@ def render_server_conf(private_key: str, port: int, wan: str) -> str:
         f"iptables -D FORWARD -o {IFACE} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; "
         f"iptables -t nat -D POSTROUTING -s {SUBNET} -o {wan} -j MASQUERADE"
     )
+    if isolate:  # insérée en dernier donc placée en tête : appareil -> appareil bloqué
+        up += f"; iptables -I FORWARD 1 -i {IFACE} -o {IFACE} -j DROP"
+        down += f"; iptables -D FORWARD -i {IFACE} -o {IFACE} -j DROP"
     return (
         "# Fichier géré par wg-wizard : utilise « sudo wg-wizard » plutôt que de le modifier à la main.\n"
         "[Interface]\n"
@@ -812,7 +836,7 @@ def install_self() -> None:
 
 def cmd_install(auto: bool = False, endpoint: str | None = None, port: int | None = None,
                 dns: str | None = None, import_path: str | None = None,
-                security: bool | None = None) -> None:
+                security: bool | None = None, from_backup: str | None = None) -> None:
     require_root()
     if is_installed() and not DRY_RUN:
         raise WizardError("Le VPN est déjà installé. Lance « sudo wg-wizard » pour le gérer, "
@@ -821,14 +845,22 @@ def cmd_install(auto: bool = False, endpoint: str | None = None, port: int | Non
         raise WizardError("Seules les distributions basées sur apt (Debian, Ubuntu) sont prises en charge.")
 
     step("1/6 · Analyse du serveur")
-    imported, easy_env = None, {}
+    imported, easy_env, migrated = None, {}, None
+    if from_backup:
+        migrated = load_migration(Path(from_backup))
+        old = migrated["meta"]
+        easy_env = {"WG_PORT": old.get("PORT"), "WG_DEFAULT_DNS": old.get("DNS")}
+        if old.get("ENDPOINT") and HOST_RE.match(old["ENDPOINT"]):
+            easy_env["WG_HOST"] = old["ENDPOINT"]  # nom de domaine : on le garde
+        ok(f"Migration : {len(parse_peers(migrated['peers']))} appareil(s) et la clé du serveur récupérés")
+        import_path = ""
     if import_path is None and not DRY_RUN:
         found = find_wg_easy_json()
         if found:
             info(f"Une installation wg-easy a été trouvée : {found}")
             if auto or confirm("Reprendre ses appareils ? Ils continueront de marcher sans rien reconfigurer"):
                 import_path = str(found)
-    if import_path:
+    if import_path and not migrated:
         imported = load_wg_easy(Path(import_path))
         easy_env = wg_easy_env()
         ok(f"{len(imported['clients'])} appareil(s) wg-easy prêts à être repris")
@@ -907,14 +939,31 @@ def cmd_install(auto: bool = False, endpoint: str | None = None, port: int | Non
     ok("Le serveur peut maintenant relayer le trafic des appareils")
 
     step("4/6 · Création des clés et de la configuration")
-    if imported:
-        private = imported["server_private"]
+    if imported or migrated:
+        private = (imported or {}).get("server_private") or migrated["private"]
         public = public_key(private)
     else:
         private, public = generate_keypair()
     meta = {"ENDPOINT": endpoint, "PORT": port, "DNS": dns, "WAN": wan,
             "SSH_PORT": ssh_port, "SERVER_PUBKEY": public, "VERSION": VERSION}
-    conf = render_server_conf(private, port, wan)
+    if migrated:
+        for key in ("NOTIFY_URL", "NOTIFY_CONNECT", "ISOLATE"):
+            if migrated["meta"].get(key):
+                meta[key] = migrated["meta"][key]
+    conf = render_server_conf(private, port, wan, meta.get("ISOLATE") == "1")
+    if migrated:
+        conf += migrated["peers"]
+        for fname, text in migrated["clients"].items():
+            text = re.sub(r"^Endpoint = .*$", f"Endpoint = {endpoint}:{port}", text, flags=re.M)
+            write_file(CLIENTS_DIR / fname, text)
+        if migrated["state"]:
+            try:
+                st = json.loads(migrated["state"])
+                st.pop("last", None)
+                st.pop("online", None)
+                save_state(st)
+            except ValueError:
+                pass
     if imported:
         for c in imported["clients"]:
             conf += peer_block(c["name"], c["pubkey"], c["psk"], c["ip"], c["enabled"])
@@ -945,6 +994,8 @@ def cmd_install(auto: bool = False, endpoint: str | None = None, port: int | Non
         step("Bonus · Protection renforcée")
         setup_security(ssh_port)
     install_self()
+    ensure_agent()
+    ok("Agent actif : surveillance du VPN, statistiques et quotas chaque minute")
 
     box("C'est prêt !", [
         f"Ton VPN tourne sur {endpoint}:{port}/udp",
@@ -955,6 +1006,11 @@ def cmd_install(auto: bool = False, endpoint: str | None = None, port: int | Non
     ])
     if imported:
         ok("Tes anciens appareils wg-easy se reconnectent tout seuls, sans rien changer.")
+    elif migrated:
+        if migrated["meta"].get("ENDPOINT") == endpoint:
+            ok("Migration terminée : tes appareils se reconnectent tout seuls (même adresse).")
+        else:
+            warn(f"Nouvelle adresse ({endpoint}) : renvoie les profils aux appareils (menu « Envoyer »).")
     elif not auto and interactive() and confirm("Ajouter ton premier appareil maintenant ?"):
         cmd_add()
 
@@ -1261,24 +1317,32 @@ def cmd_endpoint(address: str | None = None) -> None:
 # --------------------------------------------------------------------------
 
 
-def ensure_expire_timer() -> None:
-    """Installe une minuterie systemd qui coupe les accès expirés toutes les 5 minutes."""
-    service = SYSTEMD_DIR / f"{EXPIRE_UNIT}.service"
-    timer = SYSTEMD_DIR / f"{EXPIRE_UNIT}.timer"
+def ensure_agent() -> None:
+    """Installe l'agent wg-wizard : une minuterie systemd lancée chaque minute."""
+    service = SYSTEMD_DIR / f"{AGENT_UNIT}.service"
+    timer = SYSTEMD_DIR / f"{AGENT_UNIT}.timer"
     if timer.exists() and not DRY_RUN:
         return
     install_self()
+    legacy = SYSTEMD_DIR / f"{EXPIRE_UNIT}.timer"
+    if legacy.exists():
+        run(["systemctl", "disable", "--now", f"{EXPIRE_UNIT}.timer"], check=False)
+        remove_path(legacy)
+        remove_path(SYSTEMD_DIR / f"{EXPIRE_UNIT}.service")
     write_file(service, (
-        "[Unit]\nDescription=wg-wizard : coupe les accès VPN temporaires expirés\n\n"
-        f"[Service]\nType=oneshot\nExecStart=/usr/bin/env python3 {INSTALL_PATH} expire-check\n"
+        "[Unit]\nDescription=wg-wizard agent : surveillance, accès temporaires, quotas, statistiques\n\n"
+        f"[Service]\nType=oneshot\nExecStart=/usr/bin/env python3 {INSTALL_PATH} agent\n"
     ), mode=0o644)
     write_file(timer, (
-        "[Unit]\nDescription=wg-wizard : vérification des accès temporaires\n\n"
-        "[Timer]\nOnBootSec=1min\nOnUnitActiveSec=5min\nAccuracySec=30s\n\n"
+        "[Unit]\nDescription=wg-wizard agent (chaque minute)\n\n"
+        "[Timer]\nOnBootSec=1min\nOnUnitActiveSec=1min\nAccuracySec=10s\n\n"
         "[Install]\nWantedBy=timers.target\n"
     ), mode=0o644)
     run(["systemctl", "daemon-reload"], check=False)
-    run(["systemctl", "enable", "--now", f"{EXPIRE_UNIT}.timer"], check=False)
+    run(["systemctl", "enable", "--now", f"{AGENT_UNIT}.timer"], check=False)
+
+
+ensure_expire_timer = ensure_agent  # compatibilité
 
 
 def cmd_expire_check() -> None:
@@ -1298,6 +1362,7 @@ def cmd_expire_check() -> None:
     apply_config()
     for name in expired:
         ok(f"Accès temporaire expiré : « {name} » mis en pause")
+        send_alert(f"⏱ Accès expiré : {name}", f"L'accès temporaire de « {name} » est terminé : appareil mis en pause.")
 
 
 # --------------------------------------------------------------------------
@@ -1657,6 +1722,14 @@ def server_panel() -> list[str]:
     banned = re.search(r"Currently banned:\s+(\d+)", f2b)
     lines.append(key("bouclier") + (_c("1;32", "● fail2ban") + f" · {banned.group(1)} IP bloquée(s)"
                                     if banned else _c("33", "○ inactif (menu Sécurité)")))
+    if is_installed():
+        meta = load_meta()
+        url = meta.get("NOTIFY_URL", "")
+        agent = (SYSTEMD_DIR / f"{AGENT_UNIT}.timer").exists()
+        lines.append(key("agent") + (_c("1;32", "● actif") if agent else _c("33", "○ inactif"))
+                     + " · alertes " + (_c("1;32", "Discord") if "discord" in url else
+                                        _c("1;32", "ntfy") if url else _c("2", "off"))
+                     + (" · " + _c("1;35", "isolation") if meta.get("ISOLATE") == "1" else ""))
     return lines
 
 
@@ -1715,6 +1788,8 @@ def cmd_doctor(fix: bool | None = None) -> None:
               "Pare-feu : le relais du trafic VPN est bloqué",
               lambda: run(["ufw", "route", "allow", "in", "on", IFACE, "out", "on", wan]))
 
+    check((SYSTEMD_DIR / f"{AGENT_UNIT}.timer").exists(), "Agent de surveillance installé",
+          "Agent de surveillance absent (pas de relance auto, ni stats, ni quotas)", ensure_agent)
     if wg_easy_running():
         check(False, "", "Le conteneur wg-easy tourne encore et peut bloquer le port",
               lambda: (run(["docker", "stop", "wg-easy"]),
@@ -1799,7 +1874,7 @@ def cmd_backup() -> None:
 
 def _safe_member(name: str) -> bool:
     parts = Path(name).parts
-    return (name in (CONF.name, META_FILE.name)
+    return (name in (CONF.name, META_FILE.name, STATE_FILE.name)
             or (len(parts) == 2 and parts[0] == CLIENTS_DIR.name and NAME_RE.match(parts[1][:-5] or "")
                 and parts[1].endswith(".conf")))
 
@@ -1871,25 +1946,583 @@ def cmd_uninstall() -> None:
     else:
         fd = os.open(archive, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w:gz") as tar:
-            for path in (CONF, META_FILE, CLIENTS_DIR, BACKUP_DIR):
+            for path in (CONF, META_FILE, STATE_FILE, CLIENTS_DIR, BACKUP_DIR):
                 if path.exists():
                     tar.add(path, arcname=path.relative_to(WG_DIR).as_posix())
         ok(f"Archive de sécurité : {archive}")
 
     run(["systemctl", "disable", "--now", SERVICE], check=False)
-    run(["systemctl", "disable", "--now", f"{EXPIRE_UNIT}.timer"], check=False)
-    for unit in (SYSTEMD_DIR / f"{EXPIRE_UNIT}.service", SYSTEMD_DIR / f"{EXPIRE_UNIT}.timer"):
+    for unit_name in (EXPIRE_UNIT, AGENT_UNIT):
+        run(["systemctl", "disable", "--now", f"{unit_name}.timer"], check=False)
+    for unit in (SYSTEMD_DIR / f"{EXPIRE_UNIT}.service", SYSTEMD_DIR / f"{EXPIRE_UNIT}.timer",
+                 SYSTEMD_DIR / f"{AGENT_UNIT}.service", SYSTEMD_DIR / f"{AGENT_UNIT}.timer"):
         if unit.exists() or DRY_RUN:
             remove_path(unit)
     run(["systemctl", "daemon-reload"], check=False)
     run(["ufw", "delete", "allow", f"{meta.get('PORT', DEFAULT_PORT)}/udp"], check=False)
     run(["ufw", "route", "delete", "allow", "in", "on", IFACE, "out", "on", meta.get("WAN", "eth0")],
         check=False)
-    for path in (CONF, META_FILE, CLIENTS_DIR, BACKUP_DIR, SYSCTL_FILE):
-        remove_path(path)
+    for path in (CONF, META_FILE, STATE_FILE, CLIENTS_DIR, BACKUP_DIR, SYSCTL_FILE):
+        if path.exists() or DRY_RUN:
+            remove_path(path)
     ok("VPN désinstallé (SSH, Fail2ban et les mises à jour auto restent en place).")
     if INSTALL_PATH.exists() and confirm("Supprimer aussi la commande wg-wizard ?", default=False):
         remove_path(INSTALL_PATH)
+
+
+# --------------------------------------------------------------------------
+# Notifications (ntfy / Discord)
+# --------------------------------------------------------------------------
+
+
+def _rfc2047(text: str) -> str:
+    return "=?UTF-8?B?" + base64.b64encode(text.encode()).decode() + "?="
+
+
+def send_alert(title: str, message: str, url: str | None = None) -> bool:
+    """Envoie une alerte si les notifications sont configurées. Ne lève jamais d'erreur."""
+    if DRY_RUN:
+        return False
+    if url is None:
+        try:
+            url = load_meta().get("NOTIFY_URL") if META_FILE.exists() else None
+        except (OSError, WizardError):
+            url = None
+    if not url or not url.startswith("https://"):
+        return False
+    try:
+        if re.match(r"^https://(discord|discordapp)\.com/api/webhooks/", url):
+            body = json.dumps({"username": "wg-wizard", "content": f"**{title}**\n{message}"}).encode()
+            req = urllib.request.Request(url, data=body, headers={
+                "Content-Type": "application/json", "User-Agent": f"wg-wizard/{VERSION}"})
+        else:
+            req = urllib.request.Request(url, data=message.encode(), headers={
+                "Title": _rfc2047(title), "Tags": "shield", "User-Agent": f"wg-wizard/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def cmd_notify(action: str | None = None, value: str | None = None) -> None:
+    require_root()
+    meta = load_meta()
+    current = meta.get("NOTIFY_URL", "")
+    kind = "Discord" if "discord" in current else "ntfy" if current else "désactivées"
+    info(f"Alertes actuelles : {kind}")
+    actions = ["ntfy", "discord", "events", "test", "off"]
+    if action is None:
+        action = actions[choose("Que veux-tu faire ?", [
+            "Recevoir les alertes sur mon téléphone avec ntfy (gratuit, sans compte, recommandé)",
+            "Recevoir les alertes sur un salon Discord (webhook)",
+            "Activer / couper les alertes de connexion des appareils",
+            "Envoyer une alerte de test",
+            "Désactiver les alertes",
+        ])]
+    if action == "ntfy":
+        topic = value or f"wgw-{secrets.token_urlsafe(12)}"
+        if not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", topic):
+            raise WizardError("Nom de sujet ntfy invalide.")
+        meta["NOTIFY_URL"] = f"https://ntfy.sh/{topic}"
+        save_meta(meta)
+        ensure_agent()
+        step("Sur ton téléphone")
+        info("1. Installe l'appli « ntfy » (Android / iPhone, gratuite)")
+        info(f"2. Appuie sur + et abonne-toi au sujet : {_c('1;37', topic)}")
+        info(_c("2", "   Ce nom est secret : quiconque le connaît peut lire tes alertes."))
+        show_qr(meta["NOTIFY_URL"])
+        send_alert("✅ wg-wizard connecté", "Tu recevras ici les alertes de ton VPN.", meta["NOTIFY_URL"])
+        ok("Alertes ntfy activées.")
+    elif action == "discord":
+        url = value or ask("Colle l'URL du webhook Discord (Salon > Paramètres > Intégrations > Webhooks)")
+        if not re.match(r"^https://(discord|discordapp)\.com/api/webhooks/\d+/[\w-]+$", url):
+            raise WizardError("URL de webhook Discord invalide.")
+        meta["NOTIFY_URL"] = url
+        save_meta(meta)
+        ensure_agent()
+        ok("Alertes Discord activées." if send_alert("✅ wg-wizard connecté", "Les alertes du VPN arriveront ici.", url)
+           else "Webhook enregistré (le message de test n'est pas passé : vérifie l'URL).")
+    elif action == "events":
+        on = meta.get("NOTIFY_CONNECT", "1") != "1"
+        meta["NOTIFY_CONNECT"] = "1" if on else "0"
+        save_meta(meta)
+        ok("Alertes de connexion / déconnexion " + ("activées." if on else "coupées (les alertes importantes restent)."))
+    elif action == "test":
+        if not current:
+            raise WizardError("Aucune alerte configurée.")
+        if send_alert("🔔 Test wg-wizard", f"Tout fonctionne · {datetime.now():%d/%m %H:%M}"):
+            ok("Alerte envoyée : regarde ton téléphone / Discord.")
+        else:
+            ko("Échec de l'envoi (pas d'accès Internet ou URL invalide).")
+    elif action == "off":
+        meta.pop("NOTIFY_URL", None)
+        save_meta(meta)
+        ok("Alertes désactivées.")
+    else:
+        raise WizardError(f"Action inconnue : {action}")
+
+
+# --------------------------------------------------------------------------
+# Agent : surveillance, quotas, statistiques (lancé chaque minute par systemd)
+# --------------------------------------------------------------------------
+
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state: dict) -> None:
+    write_file(STATE_FILE, json.dumps(state, separators=(",", ":")))
+
+
+def month_usage(state: dict, pubkey: str, month: str) -> int:
+    return sum(sum(day.get(pubkey, [0, 0])) for date, day in state.get("daily", {}).items()
+               if date.startswith(month))
+
+
+def cmd_agent() -> None:
+    require_root()
+    if not is_installed():
+        return
+    meta = load_meta()
+    state = load_state()
+    now = int(time.time())
+
+    # 1. Chien de garde : le VPN doit tourner
+    if run(["systemctl", "is-active", SERVICE], mutating=False, check=False) != "active":
+        run(["systemctl", "restart", SERVICE], check=False)
+        time.sleep(1)
+        if run(["systemctl", "is-active", SERVICE], mutating=False, check=False) == "active":
+            send_alert("🛠 VPN relancé", "Le service était arrêté : wg-wizard l'a redémarré automatiquement.")
+        elif state.get("down_alert", 0) < now - 3600:
+            send_alert("🚨 VPN en panne", "Impossible de relancer le VPN. Lance « sudo wg-wizard doctor --fix ».")
+            state["down_alert"] = now
+
+    # 2. Accès temporaires
+    cmd_expire_check()
+
+    # 3. Statistiques de consommation (par clé publique, robuste aux renommages)
+    handshakes, transfer = collect_stats()
+    last = state.setdefault("last", {})
+    daily = state.setdefault("daily", {})
+    today = daily.setdefault(datetime.now().strftime("%Y-%m-%d"), {})
+    for pub, (rx, tx) in transfer.items():
+        prx, ptx = last.get(pub, (rx, tx))
+        drx = rx - prx if rx >= prx else rx  # compteur remis à zéro (redémarrage)
+        dtx = tx - ptx if tx >= ptx else tx
+        cur = today.get(pub, [0, 0])
+        today[pub] = [cur[0] + drx, cur[1] + dtx]
+        last[pub] = [rx, tx]
+    for old in sorted(daily)[:-90]:
+        del daily[old]
+
+    # 4. Quotas mensuels
+    month = datetime.now().strftime("%Y-%m")
+    conf = read_conf()
+    peers = parse_peers(conf)
+    names = {p["name"] for p in peers}
+    paused = state.setdefault("quota_paused", {})
+    changed = False
+    for p in peers:
+        if p["quota"] and p["enabled"] and month_usage(state, p["pubkey"], month) >= p["quota"] * 10**9:
+            conf = set_enabled(conf, p["name"], False)
+            paused[p["name"]] = month
+            changed = True
+            send_alert(f"📊 Quota atteint : {p['name']}",
+                       f"{p['quota']} Go consommés ce mois-ci : appareil en pause jusqu'au 1er du mois.")
+    for name, m in list(paused.items()):
+        if name not in names:
+            del paused[name]
+        elif m != month:
+            conf = set_enabled(conf, name, True)
+            del paused[name]
+            changed = True
+            send_alert(f"📊 Nouveau mois : {name}", "Quota remis à zéro, l'appareil peut se reconnecter.")
+    if changed:
+        backup_all("quota", quiet=True)
+        write_file(CONF, conf)
+        apply_config()
+
+    # 5. Alertes de connexion / déconnexion
+    online = state.setdefault("online", {})
+    if meta.get("NOTIFY_URL") and meta.get("NOTIFY_CONNECT", "1") == "1":
+        endpoints = collect_endpoints()
+        for p in peers:
+            ts = handshakes.get(p["pubkey"], 0)
+            is_on = bool(ts) and now - ts < ONLINE_DELAY
+            was = online.get(p["pubkey"], is_on)
+            if is_on and not was:
+                send_alert(f"🟢 {p['name']} connecté",
+                           f"Depuis {endpoints.get(p['pubkey'], 'adresse inconnue')} · IP VPN {p['ip']}")
+            elif was and not is_on:
+                send_alert(f"⚪ {p['name']} déconnecté", f"Dernier contact il y a {human_ago(now - ts) if ts else '?'}")
+            online[p["pubkey"]] = is_on
+    save_state(state)
+
+
+def cmd_stats(days: int = 7) -> None:
+    require_root()
+    state = load_state()
+    daily = state.get("daily", {})
+    peers = parse_peers(read_conf())
+    if not daily:
+        warn("Pas encore de statistiques : l'agent les enregistre chaque minute à partir de maintenant.")
+        ensure_agent()
+        return
+    dates = [(datetime.now().date().toordinal() - i) for i in range(days - 1, -1, -1)]
+    dates = [datetime.fromordinal(d).strftime("%Y-%m-%d") for d in dates]
+    month = datetime.now().strftime("%Y-%m")
+    step(f"Consommation des {days} derniers jours")
+    info(_c("1;94", f"{'APPAREIL':<20}{'TOTAL':<12}{'PAR JOUR':<{days + 3}}{'CE MOIS':<12}QUOTA"))
+    for p in peers:
+        per_day = [sum(daily.get(d, {}).get(p["pubkey"], [0, 0])) for d in dates]
+        used = month_usage(state, p["pubkey"], month)
+        if p["quota"]:
+            pct = used / (p["quota"] * 10**9) * 100
+            quota_txt = bar(pct, 10) + f" {pct:.0f} % de {p['quota']} Go"
+        else:
+            quota_txt = _c("2", "illimité")
+        info(f"{p['name'][:19]:<20}{human_bytes(sum(per_day)):<12}" + vpad(sparkline(per_day), days + 3)
+             + f"{human_bytes(used):<12}" + quota_txt)
+    step("Total du serveur par jour")
+    totals = [sum(sum(v) for v in daily.get(d, {}).values()) for d in dates]
+    peak = max(totals) or 1
+    jours = ["lun", "mar", "mer", "jeu", "ven", "sam", "dim"]
+    for d, total in zip(dates, totals):
+        dt = datetime.strptime(d, "%Y-%m-%d")
+        length = round(total / peak * 30)
+        info(f"{jours[dt.weekday()]} {dt:%d/%m}  " + _c("36", "█" * length) + _c("2", "░" * (30 - length))
+             + f"  {human_bytes(total)}")
+
+
+def cmd_quota(name: str | None = None, value: str | None = None) -> None:
+    require_root()
+    name = choose_client(name, "limiter")
+    raw = (value or ask("Quota mensuel en Go (0 = illimité)", "50")).lower().rstrip("go ").strip()
+    if raw in ("0", "off", "non", ""):
+        gb = None
+    elif raw.isdigit() and 0 < int(raw) <= 100000:
+        gb = int(raw)
+    else:
+        raise WizardError("Quota invalide : donne un nombre de Go (ex. 50) ou 0 pour illimité.")
+    write_file(CONF, set_tag(read_conf(), name, "QUOTA", gb))
+    ensure_agent()
+    ok(f"« {name} » : " + (f"limité à {gb} Go par mois (mis en pause au-delà, réactivé le 1er)."
+                           if gb else "aucune limite."))
+
+
+# --------------------------------------------------------------------------
+# Réseau : isolation, MTU
+# --------------------------------------------------------------------------
+
+
+def rebuild_server_header(conf: str, meta: dict) -> str:
+    idx = conf.find("# BEGIN client")
+    head, rest = (conf, "") if idx < 0 else (conf[:idx], conf[idx:])
+    priv = re.search(r"^PrivateKey = (\S+)", head, re.M)
+    if not priv:
+        raise WizardError("Clé privée du serveur introuvable dans wg0.conf.")
+    return render_server_conf(priv.group(1), int(meta["PORT"]), meta.get("WAN", "eth0"),
+                              meta.get("ISOLATE") == "1") + rest
+
+
+def cmd_isolate(mode: str | None = None) -> None:
+    require_root()
+    meta = load_meta()
+    current = meta.get("ISOLATE") == "1"
+    info("Isolation actuelle : " + (_c("1;32", "activée") if current else _c("33", "désactivée")))
+    info(_c("2", "Activée : les appareils accèdent à Internet et au serveur, mais ne se voient pas entre eux "
+                 "(idéal pour des invités)."))
+    if mode is None:
+        target = choose("Isolation entre appareils ?", ["Activer", "Désactiver"], 0 if not current else 1) == 0
+    elif mode in ("on", "oui", "1"):
+        target = True
+    elif mode in ("off", "non", "0"):
+        target = False
+    else:
+        raise WizardError("Utilise : isolate on | off")
+    if target == current:
+        ok("Rien à changer.")
+        return
+    backup_all("isolation", quiet=True)
+    meta["ISOLATE"] = "1" if target else "0"
+    run(["systemctl", "stop", SERVICE], check=False)  # retire les règles avec l'ancienne configuration
+    save_meta(meta)
+    write_file(CONF, rebuild_server_header(read_conf(), meta))
+    run(["systemctl", "start", SERVICE])
+    ok("Isolation " + ("activée." if target else "désactivée.") + " (coupure d'environ une seconde)")
+
+
+def cmd_mtu() -> None:
+    require_root()
+    step("Recherche de la taille de paquet idéale (MTU) côté serveur")
+    if DRY_RUN:
+        print(_c("2", "  [simulation] ping -M do -s <taille> 1.1.1.1 par dichotomie"))
+        return
+    if not shutil.which("ping"):
+        raise WizardError("ping introuvable.")
+
+    def fits(size: int) -> bool:
+        res = subprocess.run(["ping", "-M", "do", "-c", "1", "-W", "1", "-s", str(size), "1.1.1.1"],
+                             capture_output=True)
+        return res.returncode == 0
+
+    if not fits(1200):
+        raise WizardError("Mesure impossible (ping bloqué par le réseau de l'hébergeur ?).")
+    lo, hi = 1200, 1472
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        lo, hi = (mid, hi) if fits(mid) else (lo, mid - 1)
+    path_mtu = lo + 28
+    recommended = path_mtu - 80
+    ok(f"MTU du chemin Internet : {path_mtu}")
+    ok(f"MTU conseillée pour le tunnel : {recommended}")
+    if recommended >= 1420:
+        ok("La valeur par défaut de WireGuard (1420) convient parfaitement : rien à changer.")
+        return
+    warn("Le réseau du serveur réduit la taille des paquets : certains sites peuvent charger à moitié.")
+    if confirm(f"Écrire « MTU = {recommended} » dans tous les profils d'appareils ?"):
+        count = 0
+        for path in sorted(CLIENTS_DIR.glob("*.conf")):
+            text = re.sub(r"^MTU = \d+\n", "", path.read_text(), flags=re.M)
+            text = re.sub(r"^(Address = .*\n)", rf"\1MTU = {recommended}\n", text, count=1, flags=re.M)
+            write_file(path, text)
+            count += 1
+        ok(f"{count} profil(s) mis à jour. Renvoie-les aux appareils (menu « Envoyer »).")
+
+
+# --------------------------------------------------------------------------
+# Migration vers un autre serveur
+# --------------------------------------------------------------------------
+
+
+def cmd_export() -> None:
+    require_root()
+    if not is_installed() and not DRY_RUN:
+        raise WizardError("Rien à exporter : le VPN n'est pas installé.")
+    meta = load_meta()
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    archive = Path(f"/root/wg-wizard-migration-{stamp}.tar.gz")
+    if DRY_RUN:
+        print(_c("2", f"  [simulation] archive de migration vers {archive}"))
+    else:
+        fd = os.open(archive, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w:gz") as tar:
+            for path in (CONF, META_FILE, STATE_FILE, CLIENTS_DIR):
+                if path.exists():
+                    tar.add(path, arcname=path.relative_to(WG_DIR).as_posix())
+    ok(f"Archive de migration : {archive}")
+    warn("Elle contient toutes les clés privées : ne la transfère que par scp et supprime-la ensuite.")
+    step("Pour déménager sur un nouveau serveur")
+    info(f"1. Copie l'archive : scp root@{meta.get('ENDPOINT')}:{archive} root@NOUVEAU_SERVEUR:/root/")
+    info("2. Sur le nouveau serveur, installe wg-wizard puis lance :")
+    info(_c("1", f"   sudo wg-wizard install --from-backup {archive}"))
+    info("3. Tes appareils gardent leurs clés. Avec un nom de domaine, mets juste à jour le DNS ;")
+    info("   avec une IP, renvoie les profils (menu « Envoyer »).")
+
+
+def load_migration(path: Path) -> dict:
+    files = {}
+    try:
+        with tarfile.open(path, "r:gz") as tar:
+            for member in tar.getmembers():
+                if member.isfile() and _safe_member(member.name):
+                    files[member.name] = tar.extractfile(member).read().decode()
+    except (OSError, tarfile.TarError) as exc:
+        raise WizardError(f"Archive illisible : {exc}")
+    conf = files.get(CONF.name)
+    if not conf:
+        raise WizardError("Archive invalide : wg0.conf absent.")
+    priv = re.search(r"^PrivateKey = (\S+)", conf, re.M)
+    if not priv or not KEY_RE.match(priv.group(1)):
+        raise WizardError("Archive invalide : clé du serveur absente.")
+    meta = {}
+    for line in files.get(META_FILE.name, "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            meta[k.strip()] = v.strip()
+    idx = conf.find("# BEGIN client")
+    return {
+        "private": priv.group(1),
+        "peers": conf[idx:] if idx >= 0 else "",
+        "meta": meta,
+        "clients": {Path(n).name: t for n, t in files.items() if n.startswith(f"{CLIENTS_DIR.name}/")},
+        "state": files.get(STATE_FILE.name),
+    }
+
+
+# --------------------------------------------------------------------------
+# Tableau de bord web (local, accessible par tunnel SSH)
+# --------------------------------------------------------------------------
+
+WEB_PAGE = r"""<!doctype html><html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>wg-wizard</title>
+<style>
+:root{--bg:#0b0f1a;--card:#121828;--line:#243049;--txt:#d8dee9;--dim:#7d8aa5;--blue:#367bf0;--cyan:#1ec8e8;--vio:#a855f7;--ok:#22c55e;--warn:#eab308;--bad:#ef4444}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.45 ui-monospace,'DejaVu Sans Mono',Menlo,monospace;padding:24px}
+h1{display:inline-block;margin:0;font-size:30px;letter-spacing:4px;background:linear-gradient(90deg,var(--blue),var(--cyan),var(--vio));-webkit-background-clip:text;background-clip:text;color:transparent}
+.sub{color:var(--dim);margin:4px 0 20px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:18px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}.k{color:var(--dim);font-size:12px;text-transform:uppercase;letter-spacing:1px}
+.v{font-size:18px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.bar{height:6px;background:#1d2538;border-radius:3px;margin-top:8px;overflow:hidden}.bar i{display:block;height:100%;background:var(--ok)}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+th{color:var(--blue);text-align:left;font-weight:600;padding:10px;border-bottom:1px solid var(--line);font-size:12px;letter-spacing:1px}
+td{padding:9px 10px;border-bottom:1px solid #1a2133}tr:last-child td{border:0}.on{color:var(--ok)}.off{color:var(--dim)}.pause{color:var(--warn)}.exp{color:var(--bad)}
+.down{color:var(--cyan)}.up{color:var(--vio)}canvas{display:block}footer{color:var(--dim);margin-top:14px;font-size:12px}
+</style></head><body>
+<h1>WG-WIZARD</h1><div class="sub" id="sub">connexion…</div>
+<div class="grid" id="cards"></div>
+<table><thead><tr><th>APPAREIL</th><th>ÉTAT</th><th>IP VPN</th><th>IP RÉELLE</th><th>↓ DÉBIT</th><th>↑ DÉBIT</th><th>ACTIVITÉ</th><th>7 JOURS</th><th>CE MOIS</th></tr></thead><tbody id="rows"></tbody></table>
+<footer>Tableau de bord en lecture seule · rafraîchi toutes les 2 s · accessible uniquement via ton tunnel SSH</footer>
+<script>
+const hist={};
+const rate=b=>{let v=b*8,u=['b/s','kb/s','Mb/s','Gb/s'],i=0;while(v>=1000&&i<3){v/=1000;i++}return (i?v.toFixed(1):v.toFixed(0))+' '+u[i]};
+const size=b=>{let v=b,u=['o','Kio','Mio','Gio','Tio'],i=0;while(v>=1024&&i<4){v/=1024;i++}return (i?v.toFixed(1):v.toFixed(0))+' '+u[i]};
+function el(t,c,txt){const e=document.createElement(t);if(c)e.className=c;if(txt!==undefined)e.textContent=txt;return e}
+function spark(vals,color,w,h){const c=el('canvas');c.width=w;c.height=h;const x=c.getContext('2d'),m=Math.max(...vals,1),bw=w/vals.length;
+ x.fillStyle=color;vals.forEach((v,i)=>{const bh=Math.max(1,v/m*(h-2));x.fillRect(i*bw,h-bh,bw-1,bh)});return c}
+function card(k,v,pct,cls){const c=el('div','card');c.append(el('div','k',k),el('div','v '+(cls||''),v));if(pct!==undefined){const b=el('div','bar'),i=el('i');
+ i.style.width=Math.min(100,pct)+'%';i.style.background=pct<60?'var(--ok)':pct<85?'var(--warn)':'var(--bad)';b.append(i);c.append(b)}return c}
+async function tick(){try{const r=await fetch('api',{cache:'no-store'});const d=await r.json();
+ document.getElementById('sub').textContent=d.host+' · '+d.endpoint+' · v'+d.version+' · '+new Date().toLocaleTimeString('fr-FR');
+ const cards=document.getElementById('cards');cards.replaceChildren(
+  card('VPN',d.active?'● actif':'● arrêté',undefined,d.active?'on':'exp'),card('En ligne',d.online+' / '+d.peers.length),
+  card('↓ Total',rate(d.total_down)),card('↑ Total',rate(d.total_up)),
+  card('CPU',d.load.toFixed(2),d.cpu_pct),card('Mémoire',d.mem_used+'/'+d.mem_total+' Mo',d.mem_pct),
+  card('Disque',d.disk_pct.toFixed(0)+' %',d.disk_pct),card('IP bloquées',String(d.banned)));
+ const rows=document.getElementById('rows');rows.replaceChildren();
+ d.peers.forEach(p=>{(hist[p.pub]=hist[p.pub]||Array(30).fill(0)).push(p.down+p.up);hist[p.pub]=hist[p.pub].slice(-30);
+  const tr=el('tr');const st={online:['● en ligne','on'],offline:['○ absent','off'],paused:['pause','pause'],expired:['expiré','exp']}[p.state];
+  const a=el('td');a.append(spark(hist[p.pub],'#1ec8e8',120,22));const b=el('td');b.append(spark(p.week,'#367bf0',70,22));
+  tr.append(el('td','',p.name),el('td',st[1],st[0]),el('td','',p.ip),el('td','',p.endpoint||'-'),el('td','down',rate(p.down)),
+   el('td','up',rate(p.up)),a,b,el('td','',size(p.month)+(p.quota?' / '+p.quota+' Go':'')));rows.append(tr)});
+}catch(e){document.getElementById('sub').textContent='connexion perdue… (le serveur web est-il toujours lancé ?)'}}
+tick();setInterval(tick,2000);
+</script></body></html>"""
+
+
+def web_snapshot(previous: dict) -> dict:
+    peers = parse_peers(read_conf()) if CONF.exists() else []
+    handshakes, transfer = collect_stats()
+    endpoints = collect_endpoints() if not DRY_RUN else {}
+    meta = load_meta()
+    state = load_state()
+    now = time.time()
+    elapsed = max(now - previous.get("t", now - 2), 0.5)
+    dates = [datetime.fromordinal(datetime.now().date().toordinal() - i).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
+    month = datetime.now().strftime("%Y-%m")
+    out, total_down, total_up, online = [], 0.0, 0.0, 0
+    for p in peers:
+        rx, tx = transfer.get(p["pubkey"], (0, 0))
+        prx, ptx = previous.get("tr", {}).get(p["pubkey"], (rx, tx))
+        up, down = max(rx - prx, 0) / elapsed, max(tx - ptx, 0) / elapsed
+        total_down += down
+        total_up += up
+        ts = handshakes.get(p["pubkey"], 0)
+        if not p["enabled"]:
+            st = "expired" if p["expire"] and p["expire"] <= now else "paused"
+        elif ts and now - ts < ONLINE_DELAY:
+            st = "online"
+            online += 1
+        else:
+            st = "offline"
+        out.append({"name": p["name"], "pub": p["pubkey"][:8], "ip": p["ip"], "state": st,
+                    "endpoint": endpoints.get(p["pubkey"], ""), "down": down, "up": up,
+                    "week": [sum(state.get("daily", {}).get(d, {}).get(p["pubkey"], [0, 0])) for d in dates],
+                    "month": month_usage(state, p["pubkey"], month), "quota": p["quota"]})
+    previous["t"], previous["tr"] = now, transfer
+    sysd = read_sys()
+    used, total = sysd["mem"]
+    dused, dtotal = sysd["disk"]
+    f2b = run(["fail2ban-client", "status", "sshd"], mutating=False, check=False)
+    banned = re.search(r"Currently banned:\s+(\d+)", f2b)
+    return {
+        "version": VERSION, "host": os.uname().nodename,
+        "endpoint": f"{meta.get('ENDPOINT')}:{meta.get('PORT')}",
+        "active": run(["systemctl", "is-active", SERVICE], mutating=False, check=False) == "active",
+        "peers": out, "online": online, "total_down": total_down, "total_up": total_up,
+        "load": sysd["load"][0], "cpu_pct": sysd["load"][0] / sysd["cpus"] * 100,
+        "mem_used": used // 1024, "mem_total": total // 1024, "mem_pct": used / total * 100 if total else 0,
+        "disk_pct": dused / dtotal * 100 if dtotal else 0, "banned": int(banned.group(1)) if banned else 0,
+    }
+
+
+def make_web_handler(token: str):
+    previous: dict = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        server_version = "wg-wizard"
+        sys_version = ""
+
+        def log_message(self, *args):  # silencieux
+            pass
+
+        def _send(self, code: int, body: bytes, ctype: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                             "connect-src 'self'; img-src 'self'")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if path == f"/{token}":
+                self.send_response(301)
+                self.send_header("Location", f"/{token}/")
+                self.end_headers()
+            elif path == f"/{token}/":
+                self._send(200, WEB_PAGE.encode(), "text/html; charset=utf-8")
+            elif path == f"/{token}/api":
+                try:
+                    body = json.dumps(web_snapshot(previous)).encode()
+                    self._send(200, body, "application/json")
+                except Exception:
+                    self._send(500, b"{}", "application/json")
+            else:
+                self._send(404, b"introuvable", "text/plain; charset=utf-8")
+
+    return Handler
+
+
+def cmd_web(port: int = 8088) -> None:
+    require_root()
+    meta = load_meta()
+    token = secrets.token_urlsafe(18)
+    user = os.environ.get("SUDO_USER") or "root"
+    ssh_port = meta.get("SSH_PORT", "22")
+    port_opt = f"-p {ssh_port} " if ssh_port != "22" else ""
+    box("TABLEAU DE BORD WEB", [
+        "Il écoute uniquement sur ce serveur (127.0.0.1) : invisible depuis Internet.",
+        "",
+        _c("1", "1. Sur ton PC, ouvre un terminal et tape :"),
+        f"   ssh {port_opt}-L {port}:127.0.0.1:{port} {user}@{meta.get('ENDPOINT')}",
+        _c("1", "2. Puis ouvre dans ton navigateur :"),
+        f"   http://localhost:{port}/{token}/",
+        "",
+        _c("2", "Ctrl+C ici pour l'arrêter. Le lien change à chaque lancement."),
+    ])
+    if DRY_RUN:
+        return
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), make_web_handler(token))
+    except OSError as exc:
+        raise WizardError(f"Port {port} indisponible : {exc}. Essaie : sudo wg-wizard web --port 8099")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print()
+    finally:
+        server.server_close()
+        ok("Tableau de bord arrêté.")
 
 
 # --------------------------------------------------------------------------
@@ -1925,11 +2558,18 @@ def menu_sections() -> list[tuple[str, list[tuple[str, callable]]]]:
             ("Renommer", cmd_rename),
             ("Supprimer", cmd_remove),
         ]),
+        ("SUPERVISION", [
+            ("Tableau de bord web", cmd_web),
+            ("Statistiques de consommation", cmd_stats),
+            ("Alertes téléphone / Discord", cmd_notify),
+            ("Quota mensuel par appareil", cmd_quota),
+        ]),
         ("SÉCURITÉ", [
             ("Audit de sécurité /100", cmd_audit),
             ("Bouclier : attaques SSH", cmd_shield),
             ("Protection renforcée", cmd_harden),
             ("Débloquer une IP", cmd_unban),
+            ("Isolation entre appareils", cmd_isolate),
         ]),
         ("SYSTÈME", [
             ("Diagnostic et réparation", cmd_doctor),
@@ -1938,6 +2578,8 @@ def menu_sections() -> list[tuple[str, list[tuple[str, callable]]]]:
             ("Sauvegarder", cmd_backup),
             ("Restaurer une sauvegarde", cmd_restore),
             ("Changer l'adresse publique", cmd_endpoint),
+            ("Optimiser la MTU", cmd_mtu),
+            ("Exporter pour migrer", cmd_export),
             ("Mettre à jour wg-wizard", cmd_update),
             ("Désinstaller", cmd_uninstall),
         ]),
@@ -2014,6 +2656,7 @@ def main() -> int:
     p.add_argument("--dns", help=f"DNS des appareils (défaut : {DEFAULT_DNS})")
     p.add_argument("--import-wg-easy", metavar="WG0_JSON", help="reprendre les appareils d'un wg-easy")
     p.add_argument("--no-security", action="store_true", help="ne pas installer Fail2ban ni les mises à jour auto")
+    p.add_argument("--from-backup", metavar="ARCHIVE", help="reprendre un VPN exporté avec « export »")
 
     p = sub.add_parser("add", help="ajouter un ou plusieurs appareils")
     p.add_argument("names", nargs="*", metavar="NOM")
@@ -2036,6 +2679,18 @@ def main() -> int:
     p.add_argument("new", nargs="?", metavar="NOUVEAU")
     p = sub.add_parser("endpoint", help="changer l'adresse publique des profils")
     p.add_argument("address", nargs="?", metavar="ADRESSE")
+    p = sub.add_parser("stats", help="consommation jour par jour")
+    p.add_argument("--days", type=int, default=7, choices=range(1, 91), metavar="N", help="période (1-90 jours)")
+    p = sub.add_parser("quota", help="quota mensuel d'un appareil (Go)")
+    p.add_argument("name", nargs="?", metavar="NOM")
+    p.add_argument("value", nargs="?", metavar="GO", help="ex. 50, ou 0 pour illimité")
+    p = sub.add_parser("notify", help="alertes ntfy / Discord")
+    p.add_argument("action", nargs="?", choices=["ntfy", "discord", "events", "test", "off"])
+    p.add_argument("value", nargs="?", metavar="VALEUR", help="sujet ntfy ou URL du webhook Discord")
+    p = sub.add_parser("isolate", help="isoler les appareils entre eux")
+    p.add_argument("mode", nargs="?", choices=["on", "off"])
+    p = sub.add_parser("web", help="tableau de bord web (via tunnel SSH)")
+    p.add_argument("--port", type=int, default=8088)
     p = sub.add_parser("unban", help="débloquer une IP bannie par Fail2ban")
     p.add_argument("ip", nargs="?", metavar="IP")
     p = sub.add_parser("list", help="voir les appareils")
@@ -2047,7 +2702,9 @@ def main() -> int:
                           ("logs", "journal du VPN"), ("info", "fiche du serveur"),
                           ("harden", "protection renforcée"), ("backup", "sauvegarder"),
                           ("restore", "restaurer"), ("update", "mettre à jour"),
-                          ("uninstall", "désinstaller"), ("expire-check", "usage interne (minuterie)")):
+                          ("uninstall", "désinstaller"), ("export", "archive pour migrer"),
+                          ("mtu", "taille de paquet idéale"), ("agent", "usage interne (minuterie)"),
+                          ("expire-check", "usage interne")):
         sub.add_parser(cmd, help=helptext)
 
     args = parser.parse_args()
@@ -2057,7 +2714,8 @@ def main() -> int:
     actions = {
         "install": lambda: cmd_install(
             auto=args.auto, endpoint=args.endpoint, port=args.port, dns=args.dns,
-            import_path=args.import_wg_easy, security=False if args.no_security else None),
+            import_path=args.import_wg_easy, security=False if args.no_security else None,
+            from_backup=args.from_backup),
         "add": lambda: cmd_add(args.names, False if args.split else (True if args.full else None),
                                args.expire),
         "share": lambda: cmd_share(args.name, args.how),
@@ -2073,6 +2731,9 @@ def main() -> int:
         "doctor": lambda: cmd_doctor(args.fix),
         "top": cmd_top, "audit": cmd_audit, "shield": cmd_shield, "speedtest": cmd_speedtest,
         "logs": cmd_logs, "info": cmd_info, "expire-check": cmd_expire_check,
+        "stats": lambda: cmd_stats(args.days), "quota": lambda: cmd_quota(args.name, args.value),
+        "notify": lambda: cmd_notify(args.action, args.value), "isolate": lambda: cmd_isolate(args.mode),
+        "web": lambda: cmd_web(args.port), "export": cmd_export, "mtu": cmd_mtu, "agent": cmd_agent,
         "harden": cmd_harden, "backup": cmd_backup, "restore": cmd_restore,
         "update": cmd_update, "uninstall": cmd_uninstall,
     }

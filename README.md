@@ -20,24 +20,26 @@ Choisis **Express** et c'est fini. Ensuite, pour tout gérer :
 sudo wg-wizard
 ```
 
-```text
-  ╔═════════════════════════════════════════╗
-  ║  wg-wizard 2.0.0 · ton VPN WireGuard    ║
-  ╚═════════════════════════════════════════╝
-  ● VPN en marche  ·  3 appareil(s)  ·  1 connecté(s)
-
-  1. Ajouter un appareil (téléphone, PC, tablette...)
-  2. Envoyer un appareil (QR code, fichier, copier-coller)
-  3. Voir les appareils en direct
-  4. Mettre un appareil en pause
-  5. Réactiver un appareil en pause
-  6. Supprimer un appareil
-  7. Diagnostic et réparation automatique
-  8. Plus d'options...
-  0. Quitter
-```
+![Aperçu de wg-wizard : menu, radar, audit et bouclier](docs/apercu.png)
 
 > Tu préfères lire le script avant de l'exécuter ? `git clone https://github.com/Crypthium123/wg-wizard.git && cd wg-wizard && sudo python3 wg_wizard.py`
+
+## Les fonctions phares
+
+| Fonction | Commande | Ce que ça fait |
+|---|---|---|
+| Radar en direct | `top` | Débit montant et descendant de chaque appareil, mini-graphique d'activité, ping, IP réelle de connexion, charge CPU et RAM du serveur |
+| Audit de sécurité | `audit` | 10 contrôles notés sur 100 (SSH, pare-feu, Fail2ban, mises à jour, ports exposés, droits des clés...) avec les corrections à appliquer |
+| Bouclier | `shield` | Tentatives de connexion SSH des dernières 24 h, classées par IP, et IP bloquées par Fail2ban ; `unban IP` pour débloquer |
+| Accès temporaires | `add invite --expire 2h` | L'appareil est mis en pause automatiquement à l'échéance (minuterie systemd toutes les 5 min) |
+| Pause / reprise | `toggle NOM` | Couper un appareil sans perdre son profil |
+| Renommer | `rename NOM NOUVEAU` | Sans reconnexion |
+| Changer d'adresse | `endpoint ADRESSE` | Met à jour tous les profils si l'IP du serveur change |
+| Test de débit | `speedtest` | Latence, téléchargement et envoi du serveur (Cloudflare) |
+| Fiche serveur | `info` | Système, noyau, uptime, charge, mémoire, disque, état du VPN et du bouclier |
+| Journal | `logs` | Journal du service et état brut de `wg show` |
+
+L'animation de démarrage se désactive avec `--no-anim` ou `WG_WIZARD_FAST=1`, les couleurs avec `NO_COLOR=1`.
 
 ## Brancher un appareil
 
@@ -69,11 +71,19 @@ sudo wg-wizard                          menu guidé
 sudo wg-wizard install                  installation (Express ou Personnalisé)
 sudo wg-wizard install --auto           installation sans aucune question
 sudo wg-wizard add tel pc tablette      ajouter plusieurs appareils d'un coup (--split : réseau VPN seulement)
+sudo wg-wizard add invite --expire 24h  accès temporaire (30m, 2h, 3j, 2sem)
 sudo wg-wizard share pc [--qr|--text|--file]
-sudo wg-wizard list [--live]            appareils, état en ligne, volumes échangés
-sudo wg-wizard pause pc                 couper un appareil sans le supprimer
-sudo wg-wizard resume pc                le rétablir
+sudo wg-wizard list                     appareils, état, expiration, volumes échangés
+sudo wg-wizard top                      radar en direct
+sudo wg-wizard pause | resume | toggle pc
+sudo wg-wizard rename pc pc-bureau      renommer
 sudo wg-wizard remove pc                supprimer un appareil
+sudo wg-wizard audit                    audit de sécurité noté sur 100
+sudo wg-wizard shield                   attaques SSH des dernières 24 h
+sudo wg-wizard unban 1.2.3.4            débloquer une IP
+sudo wg-wizard speedtest                débit du serveur
+sudo wg-wizard info | logs              fiche du serveur / journal du VPN
+sudo wg-wizard endpoint vpn.exemple.fr  changer l'adresse publique des profils
 sudo wg-wizard doctor [--fix]           diagnostic + réparation automatique
 sudo wg-wizard harden                   activer la protection renforcée après coup
 sudo wg-wizard backup | restore         sauvegarder / revenir en arrière
@@ -110,11 +120,13 @@ sudo wg-wizard install --import-wg-easy ~/vpn-wireguard/config/wg0.json
 /etc/sysctl.d/99-wg-wizard.conf       routage IPv4 permanent
 /etc/fail2ban/jail.d/wg-wizard.local  protection SSH (si activée)
 /usr/local/sbin/wg-wizard             la commande elle-même
+/etc/systemd/system/wg-wizard-expire.*  minuterie des accès temporaires (si utilisés)
 ```
 
 ## Choix de conception
 
 - **Tunnel complet par défaut** : `AllowedIPs = 0.0.0.0/0, ::/0`. Le serveur ne route pas l'IPv6 : le trafic IPv6 entre dans le tunnel et y est abandonné, ce qui empêche toute fuite de l'adresse IPv6 réelle ; les applications basculent en IPv4.
+- **Accès temporaires** : l'échéance est notée dans le bloc de l'appareil (`# EXPIRE <horodatage>`). À l'expiration, l'appareil est mis en pause, pas supprimé ; le réactiver retire l'échéance.
 - **Pause sans suppression** : les lignes de l'appareil sont commentées dans `wg0.conf` (`#~`), donc ignorées par WireGuard, mais gardées pour une réactivation instantanée.
 - **Entrées contrôlées** : interface réseau, noms d'appareils, ports, DNS et fichiers de sauvegarde restaurés sont validés avant usage.
 - **Droits des fichiers** : créés directement en `600` (dossiers `700`), sans fenêtre de lecture intermédiaire.

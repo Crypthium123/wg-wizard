@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-wg-wizard 2 : ton VPN WireGuard en une commande, sans rien connaître à Linux.
+wg-wizard 3 : ton VPN WireGuard en une commande, sans rien connaître à Linux.
 
 Cible : serveur Debian / Ubuntu (apt). Aucune dépendance Python externe.
 
@@ -14,9 +14,16 @@ Commandes directes :
     wg-wizard install [--auto]           installer le VPN (--auto : zéro question)
     wg-wizard add NOM [NOM...]           ajouter un ou plusieurs appareils (--split)
     wg-wizard share NOM                  envoyer un profil (QR, copier-coller, fichier)
-    wg-wizard list [--live]              voir les appareils (--live : en direct)
+    wg-wizard add NOM --expire 2h        accès temporaire, coupé automatiquement
+    wg-wizard list / top                 voir les appareils / radar en direct
     wg-wizard pause NOM / resume NOM     couper / rétablir un appareil sans le supprimer
+    wg-wizard rename NOM NOUVEAU         renommer un appareil
     wg-wizard remove NOM                 supprimer un appareil
+    wg-wizard audit                      audit de sécurité noté sur 100
+    wg-wizard shield / unban IP          attaques SSH bloquées, débannir une IP
+    wg-wizard speedtest                  débit du serveur
+    wg-wizard info / logs                fiche du serveur / journal du VPN
+    wg-wizard endpoint ADRESSE           changer l'adresse publique des profils
     wg-wizard doctor [--fix]             diagnostic et réparation automatique
     wg-wizard harden                     protection renforcée (Fail2ban, mises à jour auto)
     wg-wizard backup / restore           sauvegarder / restaurer
@@ -28,6 +35,7 @@ Commandes directes :
 from __future__ import annotations
 
 import argparse
+import random
 import ipaddress
 import json
 import os
@@ -40,10 +48,11 @@ import tarfile
 import time
 import unicodedata
 import urllib.request
+from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "2.0.0"
+VERSION = "3.0.0"
 
 # --------------------------------------------------------------------------
 # Constantes
@@ -63,6 +72,8 @@ META_FILE = WG_DIR / "wg-wizard.env"
 SYSCTL_FILE = Path("/etc/sysctl.d/99-wg-wizard.conf")
 FAIL2BAN_JAIL = Path("/etc/fail2ban/jail.d/wg-wizard.local")
 AUTO_UPGRADES = Path("/etc/apt/apt.conf.d/20auto-upgrades")
+SYSTEMD_DIR = Path("/etc/systemd/system")
+EXPIRE_UNIT = "wg-wizard-expire"
 
 SUBNET = ipaddress.ip_network("10.8.0.0/24")
 SERVER_IP = "10.8.0.1"
@@ -87,6 +98,7 @@ PEER_RE = re.compile(
     re.S,
 )
 OFF = "#~ "  # préfixe des lignes d'un appareil en pause (ignorées par WireGuard)
+EXPIRE_RE = re.compile(r"^# EXPIRE (\d+)$", re.M)
 
 DRY_RUN = False
 
@@ -100,10 +112,57 @@ class WizardError(Exception):
 # --------------------------------------------------------------------------
 
 _COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+_TRUECOLOR = os.environ.get("COLORTERM", "") in ("truecolor", "24bit")
+NO_ANIM = os.environ.get("WG_WIZARD_FAST") is not None
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+BANNER = [
+    "██╗    ██╗ ██████╗       ██╗    ██╗██╗███████╗ █████╗ ██████╗ ██████╗ ",
+    "██║    ██║██╔════╝       ██║    ██║██║╚══███╔╝██╔══██╗██╔══██╗██╔══██╗",
+    "██║ █╗ ██║██║  ███╗█████╗██║ █╗ ██║██║  ███╔╝ ███████║██████╔╝██║  ██║",
+    "██║███╗██║██║   ██║╚════╝██║███╗██║██║ ███╔╝  ██╔══██║██╔══██╗██║  ██║",
+    "╚███╔███╔╝╚██████╔╝      ╚███╔███╔╝██║███████╗██║  ██║██║  ██║██████╔╝",
+    " ╚══╝╚══╝  ╚═════╝        ╚══╝╚══╝ ╚═╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝╚═════╝ ",
+]
+# Dégradé bleu Kali -> cyan -> violet
+GRADIENT = [(54, 123, 240), (38, 150, 250), (30, 190, 245), (80, 160, 250), (130, 110, 245), (175, 80, 235)]
+TAGLINES = [
+    "Ton tunnel chiffré, prêt en deux minutes.",
+    "Curve25519 · ChaCha20-Poly1305 · zéro fichier à éditer.",
+    "Un port UDP qui ne répond qu'à la bonne clé.",
+    "Le Wi-Fi public n'a plus rien à voir.",
+    "Un appareil, une clé. Toujours.",
+    "Ton trafic, ton serveur, tes règles.",
+]
+SPARK = " ▁▂▃▄▅▆▇█"
 
 
 def _c(code: str, text: str) -> str:
     return f"\033[{code}m{text}\033[0m" if _COLOR else text
+
+
+def _rgb(rgb: tuple[int, int, int], text: str, bold: bool = False) -> str:
+    if not _COLOR:
+        return text
+    r, g, b = rgb
+    if _TRUECOLOR:
+        seq = f"38;2;{r};{g};{b}"
+    else:
+        seq = f"38;5;{16 + 36 * round(r / 51) + 6 * round(g / 51) + round(b / 51)}"
+    return f"\033[{'1;' if bold else ''}{seq}m{text}\033[0m"
+
+
+def vlen(text: str) -> int:
+    """Longueur visible (sans les codes couleur)."""
+    return len(ANSI_RE.sub("", text))
+
+
+def vpad(text: str, width: int) -> str:
+    return text + " " * max(0, width - vlen(text))
+
+
+def term_width() -> int:
+    return shutil.get_terminal_size((80, 24)).columns
 
 
 def info(msg: str = "") -> None:
@@ -111,28 +170,93 @@ def info(msg: str = "") -> None:
 
 
 def step(msg: str) -> None:
-    print(_c("1;36", f"\n==> {msg}"))
+    print("\n" + _c("1;94", "[*] ") + _c("1", msg))
 
 
 def ok(msg: str) -> None:
-    print(_c("32", f"  [OK] {msg}"))
+    print(_c("1;32", "  [+] ") + msg)
 
 
 def warn(msg: str) -> None:
-    print(_c("33", f"  [!]  {msg}"))
+    print(_c("1;33", "  [!] ") + msg)
 
 
 def ko(msg: str) -> None:
-    print(_c("31", f"  [KO] {msg}"))
+    print(_c("1;31", "  [-] ") + msg)
 
 
-def box(title: str, lines: list[str]) -> None:
-    width = max([len(title) + 4] + [len(line) + 4 for line in lines])
+def box(title: str, lines: list[str], color: str = "1;94") -> None:
+    width = max([vlen(title) + 6] + [vlen(line) + 2 for line in lines])
     print()
-    print(_c("1;32", "  ┌─ " + title + " " + "─" * (width - len(title) - 3) + "┐"))
+    print("  " + _c(color, "╭─[ ") + _c("1;37", title) + _c(color, " ]" + "─" * (width - vlen(title) - 5) + "╮"))
     for line in lines:
-        print(_c("1;32", "  │ ") + line.ljust(width - 1) + _c("1;32", "│"))
-    print(_c("1;32", "  └" + "─" * width + "┘"))
+        print("  " + _c(color, "│ ") + vpad(line, width - 1) + _c(color, "│"))
+    print("  " + _c(color, "╰" + "─" * width + "╯"))
+
+
+def bar(pct: float, width: int = 14) -> str:
+    pct = max(0.0, min(100.0, pct))
+    filled = round(pct / 100 * width)
+    color = "32" if pct < 60 else "33" if pct < 85 else "31"
+    return _c(color, "█" * filled) + _c("2", "░" * (width - filled))
+
+
+def sparkline(values) -> str:
+    values = list(values)
+    top = max(values) if values else 0
+    if not top:
+        return _c("2", "▁" * len(values))
+    return _c("36", "".join(SPARK[min(8, int(v / top * 8 + 0.999))] if v else SPARK[1] for v in values))
+
+
+def human_rate(bytes_per_s: float) -> str:
+    bits = bytes_per_s * 8
+    for unit in ("b/s", "kb/s", "Mb/s", "Gb/s"):
+        if bits < 1000:
+            return f"{bits:.0f} {unit}" if unit == "b/s" else f"{bits:.1f} {unit}"
+        bits /= 1000
+    return f"{bits:.1f} Tb/s"
+
+
+def print_banner() -> None:
+    print()
+    if term_width() >= 76:
+        for line, rgb in zip(BANNER, GRADIENT):
+            print("  " + _rgb(rgb, line, bold=True))
+    else:
+        print("  " + _rgb(GRADIENT[0], "▌ W G - W I Z A R D ▐", bold=True))
+    print("  " + _c("2", f"v{VERSION} · by Crypthium · ") + _c("3;36", random.choice(TAGLINES)))
+
+
+def boot_sequence() -> None:
+    """Petite séquence de démarrage façon terminal (désactivable : WG_WIZARD_FAST=1)."""
+    if NO_ANIM or not _COLOR or not interactive():
+        return
+    for msg in ("Chargement du module WireGuard", "Lecture de la configuration", "Analyse des appareils"):
+        sys.stdout.write(_c("1;94", "  [*] ") + _c("2", msg))
+        sys.stdout.flush()
+        for _ in range(3):
+            time.sleep(0.04)
+            sys.stdout.write(_c("2", "."))
+            sys.stdout.flush()
+        print(_c("1;32", " ok"))
+
+
+def kali_prompt(context: str = "wg-wizard") -> str:
+    """Invite façon Kali : ┌──(root㉿hôte)-[contexte] / └─# """
+    is_root = os.geteuid() == 0
+    try:
+        user = pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:
+        user = "root" if is_root else "user"
+    host = os.uname().nodename.split(".")[0]
+    frame = "1;94"
+    print("\n" + _c(frame, "┌──(") + _c("1;31" if is_root else "1;94", f"{user}㉿{host}")
+          + _c(frame, ")-[") + _c("1;37", context) + _c(frame, "]"))
+    try:
+        return input(_c(frame, "└─") + _c("1;31" if is_root else "1;94", "#" if is_root else "$") + " ").strip()
+    except EOFError:
+        return ""
 
 
 def interactive() -> bool:
@@ -451,17 +575,20 @@ def parse_peers(conf: str) -> list[dict]:
         body = "\n".join(line[len(OFF):] if line.startswith(OFF) else line for line in lines)
         pub = re.search(r"PublicKey = (\S+)", body)
         addr = re.search(r"AllowedIPs = ([\d.]+)/32", body)
+        exp = EXPIRE_RE.search(body)
         peers.append({
             "name": m.group("name"),
             "pubkey": pub.group(1) if pub else "",
             "ip": addr.group(1) if addr else "",
             "enabled": enabled,
+            "expire": int(exp.group(1)) if exp else None,
         })
     return peers
 
 
-def peer_block(name: str, pub: str, psk: str | None, ip: str, enabled: bool = True) -> str:
-    lines = ["[Peer]", f"PublicKey = {pub}"]
+def peer_block(name: str, pub: str, psk: str | None, ip: str, enabled: bool = True,
+               expire: int | None = None) -> str:
+    lines = ([f"# EXPIRE {expire}"] if expire else []) + ["[Peer]", f"PublicKey = {pub}"]
     if psk:
         lines.append(f"PresharedKey = {psk}")
     lines.append(f"AllowedIPs = {ip}/32")
@@ -477,6 +604,39 @@ def _block_re(name: str) -> re.Pattern:
 
 def remove_block(conf: str, name: str) -> str:
     return _block_re(name).sub("", conf, count=1)
+
+
+def clear_expire(conf: str, name: str) -> str:
+    def repl(m):
+        lines = [line for line in m.group(1).splitlines()
+                 if not re.match(rf"^({re.escape(OFF)})?# EXPIRE \d+$", line)]
+        return f"# BEGIN client {name}\n" + "\n".join(lines) + f"\n# END client {name}\n\n"
+    return _block_re(name).sub(repl, conf, count=1)
+
+
+def rename_block(conf: str, old: str, new: str) -> str:
+    return _block_re(old).sub(
+        lambda m: f"# BEGIN client {new}\n{m.group(1)}# END client {new}\n\n", conf, count=1)
+
+
+def parse_duration(raw: str) -> int:
+    """« 30m », « 2h », « 3j », « 1d », « 2sem » -> secondes."""
+    match = re.fullmatch(r"\s*(\d+)\s*(m|min|h|j|d|sem|w)\s*", raw.lower())
+    if not match or int(match.group(1)) == 0:
+        raise WizardError("Durée invalide. Exemples : 30m, 2h, 3j, 2sem.")
+    unit = {"m": 60, "min": 60, "h": 3600, "j": 86400, "d": 86400, "sem": 604800, "w": 604800}
+    return int(match.group(1)) * unit[match.group(2)]
+
+
+def human_left(ts: int) -> str:
+    left = ts - int(time.time())
+    if left <= 0:
+        return "expiré"
+    if left < 3600:
+        return f"{left // 60 + 1} min"
+    if left < 172800:
+        return f"{left // 3600} h"
+    return f"{left // 86400} j"
 
 
 def set_enabled(conf: str, name: str, enabled: bool) -> str:
@@ -828,13 +988,15 @@ def choose_client(name: str | None, action: str, only=None) -> str:
     return peers[choose(f"Quel appareil {action} ?", labels)]["name"]
 
 
-def cmd_add(names: list[str] | None = None, full_tunnel: bool | None = None) -> None:
+def cmd_add(names: list[str] | None = None, full_tunnel: bool | None = None,
+            expire: str | None = None) -> None:
     require_root()
     meta = load_meta()
     conf = read_conf()
     peers = parse_peers(conf)
     taken = {p["name"] for p in peers}
 
+    guided = not names
     if not names:
         names = [ask("Nom de l'appareil (ex. telephone, pc-portable)", f"appareil-{len(peers) + 1}")]
     clean = []
@@ -855,6 +1017,16 @@ def cmd_add(names: list[str] | None = None, full_tunnel: bool | None = None) -> 
             "Seulement accéder au serveur (réseau privé du VPN)",
         ]) == 0
 
+    if expire is None and guided:
+        durations = [None, "1h", "24h", "7j"]
+        idx = choose("Durée de l'accès ?", [
+            "Permanent", "1 heure (invité de passage)", "24 heures", "7 jours", "Autre durée...",
+        ])
+        expire = durations[idx] if idx < 4 else ask("Durée (ex. 30m, 2h, 3j, 2sem)")
+    expire_ts = None
+    if expire:
+        expire_ts = int(time.time()) + parse_duration(expire)
+
     backup_all("ajout", quiet=True)
     used = [p["ip"] for p in peers]
     created = []
@@ -865,10 +1037,14 @@ def cmd_add(names: list[str] | None = None, full_tunnel: bool | None = None) -> 
         psk = generate_psk()
         client_conf = render_client_conf(meta, private, ip, psk, full_tunnel)
         write_file(CLIENTS_DIR / f"{name}.conf", client_conf)
-        conf += peer_block(name, public, psk, ip)
+        conf += peer_block(name, public, psk, ip, expire=expire_ts)
         created.append((name, ip, client_conf))
     write_file(CONF, conf)
     apply_config()
+    if expire_ts:
+        ensure_expire_timer()
+        ok(f"Accès temporaire : coupé automatiquement le "
+           f"{datetime.fromtimestamp(expire_ts):%d/%m à %H:%M} ({human_left(expire_ts)})")
 
     for name, ip, client_conf in created:
         ok(f"Appareil « {name} » créé ({ip})")
@@ -975,10 +1151,14 @@ def print_table(peers: list[dict]) -> int:
     handshakes, transfer = collect_stats()
     now = int(time.time())
     online = 0
-    info(_c("1", f"{'APPAREIL':<20}{'ÉTAT':<14}{'ADRESSE':<12}{'DERNIER CONTACT':<17}{'REÇU':<11}ENVOYÉ"))
+    info(_c("1", f"{'APPAREIL':<20}{'ÉTAT':<12}{'EXPIRE':<9}{'ADRESSE':<12}{'DERNIER CONTACT':<17}"
+               f"{'REÇU':<11}ENVOYÉ"))
     for p in peers:
         ts = handshakes.get(p["pubkey"], 0)
-        if not p["enabled"]:
+        exp = human_left(p["expire"]) if p.get("expire") else "-"
+        if not p["enabled"] and p.get("expire") and p["expire"] <= now:
+            state, color = "expiré", "31"
+        elif not p["enabled"]:
             state, color = "en pause", "33"
         elif ts and now - ts < ONLINE_DELAY:
             state, color = "en ligne", "32"
@@ -987,7 +1167,7 @@ def print_table(peers: list[dict]) -> int:
             state, color = "hors ligne", "2"
         last = "jamais" if not ts else human_ago(now - ts)
         rx, tx = transfer.get(p["pubkey"], (0, 0))
-        info(f"{p['name']:<20}" + _c(color, f"{state:<14}") +
+        info(f"{p['name']:<20}" + _c(color, f"{state:<12}") + f"{exp:<9}"
              f"{p['ip']:<12}{last:<17}{human_bytes(rx):<11}{human_bytes(tx)}")
     return online
 
@@ -1003,18 +1183,7 @@ def cmd_list(live: bool = False) -> None:
         online = print_table(peers)
         info(f"\n  {len(peers)} appareil(s), {online} en ligne.")
         return
-    try:
-        while True:
-            peers = parse_peers(read_conf())
-            print("\033[2J\033[H", end="")
-            print(_c("1;36", f"  wg-wizard · appareils en direct · {datetime.now():%H:%M:%S}\n"))
-            online = print_table(peers) if peers else 0
-            info(f"\n  {len(peers)} appareil(s), {online} en ligne.   " + _c("2", "Ctrl+C pour quitter"))
-            if DRY_RUN:
-                return
-            time.sleep(2)
-    except KeyboardInterrupt:
-        print()
+    cmd_top()
 
 
 def _toggle(name: str | None, enabled: bool) -> None:
@@ -1022,7 +1191,10 @@ def _toggle(name: str | None, enabled: bool) -> None:
     verb = "réactiver" if enabled else "mettre en pause"
     name = choose_client(name, f"{verb}", only=lambda p: p["enabled"] != enabled)
     backup_all("pause" if not enabled else "reprise", quiet=True)
-    write_file(CONF, set_enabled(read_conf(), name, enabled))
+    conf = set_enabled(read_conf(), name, enabled)
+    if enabled:
+        conf = clear_expire(conf, name)  # sinon il serait recoupé aussitôt
+    write_file(CONF, conf)
     apply_config()
     if enabled:
         ok(f"« {name} » peut de nouveau se connecter.")
@@ -1036,6 +1208,461 @@ def cmd_pause(name: str | None = None) -> None:
 
 def cmd_resume(name: str | None = None) -> None:
     _toggle(name, True)
+
+
+def cmd_toggle(name: str | None = None) -> None:
+    require_root()
+    name = choose_client(name, "mettre en pause / réactiver")
+    peer = next(p for p in parse_peers(read_conf()) if p["name"] == name)
+    _toggle(name, not peer["enabled"])
+
+
+def cmd_rename(old: str | None = None, new: str | None = None) -> None:
+    require_root()
+    old = choose_client(old, "renommer")
+    raw = new or ask("Nouveau nom")
+    new = slugify(raw)
+    if not new or not NAME_RE.match(new):
+        raise WizardError(f"Nom invalide : « {raw} ».")
+    conf = read_conf()
+    if new in {p["name"] for p in parse_peers(conf)}:
+        raise WizardError(f"Un appareil nommé « {new} » existe déjà.")
+    backup_all("renommage", quiet=True)
+    write_file(CONF, rename_block(conf, old, new))
+    src, dst = CLIENTS_DIR / f"{old}.conf", CLIENTS_DIR / f"{new}.conf"
+    if DRY_RUN:
+        print(_c("2", f"  [simulation] {src} -> {dst}"))
+    elif src.exists():
+        src.rename(dst)
+    ok(f"« {old} » s'appelle maintenant « {new} » (aucune reconnexion nécessaire).")
+
+
+def cmd_endpoint(address: str | None = None) -> None:
+    """Change l'adresse publique inscrite dans tous les profils (IP qui a changé, nouveau domaine)."""
+    require_root()
+    meta = load_meta()
+    address = address or ask("Nouvelle adresse publique (IPv4 ou domaine)",
+                             detect_public_ip() or meta.get("ENDPOINT"))
+    validate_endpoint(address)
+    backup_all("adresse", quiet=True)
+    meta["ENDPOINT"] = address
+    save_meta(meta)
+    count = 0
+    for path in (sorted(CLIENTS_DIR.glob("*.conf")) if CLIENTS_DIR.exists() else []):
+        text = re.sub(r"^Endpoint = .*$", f"Endpoint = {address}:{meta['PORT']}", path.read_text(), flags=re.M)
+        write_file(path, text)
+        count += 1
+    ok(f"Adresse mise à jour dans {count} profil(s) : {address}:{meta['PORT']}")
+    warn("Les appareils gardent l'ancienne adresse : renvoie-leur le profil (menu « Envoyer »).")
+
+
+# --------------------------------------------------------------------------
+# Accès temporaires (minuterie systemd)
+# --------------------------------------------------------------------------
+
+
+def ensure_expire_timer() -> None:
+    """Installe une minuterie systemd qui coupe les accès expirés toutes les 5 minutes."""
+    service = SYSTEMD_DIR / f"{EXPIRE_UNIT}.service"
+    timer = SYSTEMD_DIR / f"{EXPIRE_UNIT}.timer"
+    if timer.exists() and not DRY_RUN:
+        return
+    install_self()
+    write_file(service, (
+        "[Unit]\nDescription=wg-wizard : coupe les accès VPN temporaires expirés\n\n"
+        f"[Service]\nType=oneshot\nExecStart=/usr/bin/env python3 {INSTALL_PATH} expire-check\n"
+    ), mode=0o644)
+    write_file(timer, (
+        "[Unit]\nDescription=wg-wizard : vérification des accès temporaires\n\n"
+        "[Timer]\nOnBootSec=1min\nOnUnitActiveSec=5min\nAccuracySec=30s\n\n"
+        "[Install]\nWantedBy=timers.target\n"
+    ), mode=0o644)
+    run(["systemctl", "daemon-reload"], check=False)
+    run(["systemctl", "enable", "--now", f"{EXPIRE_UNIT}.timer"], check=False)
+
+
+def cmd_expire_check() -> None:
+    """Appelé par la minuterie : met en pause les appareils dont l'accès a expiré."""
+    require_root()
+    if not CONF.exists():
+        return
+    conf = read_conf()
+    now = int(time.time())
+    expired = [p["name"] for p in parse_peers(conf) if p["enabled"] and p["expire"] and p["expire"] <= now]
+    if not expired:
+        return
+    backup_all("expiration", quiet=True)
+    for name in expired:
+        conf = set_enabled(conf, name, False)
+    write_file(CONF, conf)
+    apply_config()
+    for name in expired:
+        ok(f"Accès temporaire expiré : « {name} » mis en pause")
+
+
+# --------------------------------------------------------------------------
+# Radar en direct
+# --------------------------------------------------------------------------
+
+
+def collect_endpoints() -> dict:
+    out = run(["wg", "show", IFACE, "endpoints"], mutating=False, check=False)
+    eps = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] != "(none)":
+            eps[parts[0]] = parts[1].rsplit(":", 1)[0].strip("[]")
+    return eps
+
+
+def ping_many(ips: list[str]) -> dict:
+    """Ping de tous les appareils en parallèle (1 s maximum)."""
+    if not ips or not shutil.which("ping"):
+        return {}
+    procs = {ip: subprocess.Popen(["ping", "-c1", "-W1", ip], stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True) for ip in ips}
+    result = {}
+    for ip, proc in procs.items():
+        out, _ = proc.communicate()
+        match = re.search(r"time=([\d.]+) ms", out or "")
+        result[ip] = float(match.group(1)) if match else None
+    return result
+
+
+def read_sys() -> dict:
+    data = {}
+    try:
+        data["load"] = os.getloadavg()
+    except OSError:
+        data["load"] = (0.0, 0.0, 0.0)
+    try:
+        mem = dict(re.findall(r"^(\w+):\s+(\d+)", Path("/proc/meminfo").read_text(), re.M))
+        total, avail = int(mem["MemTotal"]), int(mem["MemAvailable"])
+        data["mem"] = (total - avail, total)
+    except (OSError, KeyError, ValueError):
+        data["mem"] = (0, 0)
+    try:
+        data["uptime"] = int(float(Path("/proc/uptime").read_text().split()[0]))
+    except (OSError, ValueError, IndexError):
+        data["uptime"] = 0
+    usage = shutil.disk_usage("/")
+    data["disk"] = (usage.used, usage.total)
+    data["cpus"] = os.cpu_count() or 1
+    return data
+
+
+def cmd_top() -> None:
+    """Radar : débit en direct, mini-graphiques, ping et IP réelle de chaque appareil."""
+    require_root()
+    history: dict[str, deque] = {}
+    previous, prev_time = {}, time.time()
+    tick = 0
+    pings: dict = {}
+    try:
+        while True:
+            peers = parse_peers(read_conf())
+            handshakes, transfer = collect_stats()
+            endpoints = collect_endpoints() if not DRY_RUN else {}
+            now = time.time()
+            elapsed = max(now - prev_time, 0.1)
+            online_ips = [p["ip"] for p in peers if p["enabled"]
+                          and now - handshakes.get(p["pubkey"], 0) < ONLINE_DELAY]
+            if tick % 2 == 0 and not DRY_RUN:
+                pings = ping_many(online_ips)
+            sysd = read_sys()
+
+            print("\033[2J\033[H", end="")
+            print("  " + _rgb(GRADIENT[0], "▌WG-WIZARD▐", bold=True) + _c("1;37", " RADAR ")
+                  + _c("2", f"· {datetime.now():%H:%M:%S} · Ctrl+C pour quitter"))
+            used, total = sysd["mem"]
+            print("  " + _c("2", "cpu ") + bar(sysd["load"][0] / sysd["cpus"] * 100, 10)
+                  + _c("2", f" {sysd['load'][0]:.2f}   ram ") + bar(used / total * 100 if total else 0, 10)
+                  + _c("2", f" {used // 1024} / {total // 1024} Mo"))
+            print()
+            print("  " + _c("1;94", f"{'APPAREIL':<18}{'ÉTAT':<11}{'IP VPN':<11}{'IP RÉELLE':<17}"
+                                    f"{'↓ DÉBIT':<12}{'↑ DÉBIT':<12}{'ACTIVITÉ':<26}PING"))
+            total_down = total_up = 0.0
+            for p in peers:
+                pub = p["pubkey"]
+                rx, tx = transfer.get(pub, (0, 0))
+                prx, ptx = previous.get(pub, (rx, tx))
+                up = max(rx - prx, 0) / elapsed    # reçu par le serveur = envoyé par l'appareil
+                down = max(tx - ptx, 0) / elapsed  # envoyé par le serveur = téléchargé par l'appareil
+                previous[pub] = (rx, tx)
+                total_down += down
+                total_up += up
+                hist = history.setdefault(pub, deque([0] * 24, maxlen=24))
+                hist.append(down + up)
+                ts = handshakes.get(pub, 0)
+                if not p["enabled"]:
+                    state, color = ("expiré", "31") if p["expire"] and p["expire"] <= now else ("pause", "33")
+                elif ts and now - ts < ONLINE_DELAY:
+                    state, color = "● en ligne", "1;32"
+                else:
+                    state, color = "○ absent", "2"
+                ping = pings.get(p["ip"])
+                ping_txt = _c("2", "-") if ping is None else _c("32" if ping < 60 else "33", f"{ping:.0f} ms")
+                print("  " + f"{p['name'][:17]:<18}" + _c(color, f"{state:<11}") + f"{p['ip']:<11}"
+                      + f"{endpoints.get(pub, '-')[:16]:<17}" + _c("36", f"{human_rate(down):<12}")
+                      + _c("35", f"{human_rate(up):<12}") + vpad(sparkline(hist), 26) + ping_txt)
+            if not peers:
+                info(_c("2", "Aucun appareil. Ajoute-en un depuis le menu."))
+            print()
+            print("  " + _c("1", "TOTAL ") + _c("36", f"↓ {human_rate(total_down)}") + "   "
+                  + _c("35", f"↑ {human_rate(total_up)}") + _c("2", f"   ·  {len(online_ips)} en ligne"
+                                                                     f" / {len(peers)} appareil(s)"))
+            if DRY_RUN:
+                return
+            prev_time = now
+            tick += 1
+            time.sleep(2)
+    except KeyboardInterrupt:
+        print()
+
+
+# --------------------------------------------------------------------------
+# Sécurité : audit, bouclier, débit, journal, fiche serveur
+# --------------------------------------------------------------------------
+
+
+def exposed_ports() -> list[tuple[str, str, str]]:
+    """Services qui écoutent sur Internet : (protocole, port, programme)."""
+    out = run(["ss", "-tulnpH"], mutating=False, check=False)
+    found = set()
+    for line in out.splitlines():
+        cols = line.split()
+        if len(cols) < 5:
+            continue
+        proto, local = cols[0], cols[4]
+        addr, _, port = local.rpartition(":")
+        addr = addr.split("%")[0].strip("[]")
+        if addr.startswith("127.") or addr in ("::1", "localhost") or not port.isdigit():
+            continue
+        prog = re.search(r'users:\(\("([^"]+)"', line)
+        found.add((proto, port, prog.group(1) if prog else "?"))
+    return sorted(found, key=lambda x: (int(x[1]), x[0]))
+
+
+def cmd_audit() -> None:
+    require_root()
+    step("Audit de sécurité du serveur")
+    meta = load_meta() if (is_installed() or DRY_RUN) else {}
+    sshd = run(["sshd", "-T"], mutating=False, check=False)
+    ssh_port = meta.get("SSH_PORT") or str(detect_ssh_port())
+    wg_port = meta.get("PORT", str(DEFAULT_PORT))
+
+    pw = re.search(r"^passwordauthentication (\w+)", sshd, re.M)
+    root = re.search(r"^permitrootlogin (\S+)", sshd, re.M)
+    ufw = run(["ufw", "status"], mutating=False, check=False).lower()
+    f2b = run(["systemctl", "is-active", "fail2ban"], mutating=False, check=False) == "active"
+    auto = AUTO_UPGRADES.exists() and 'Unattended-Upgrade "1"' in AUTO_UPGRADES.read_text()
+    pending = run(["apt", "list", "--upgradable"], mutating=False, check=False)
+    sec_updates = [line for line in pending.splitlines() if "-security" in line]
+    reboot = Path("/var/run/reboot-required").exists()
+    secret_files = [f for f in [CONF, META_FILE] + (list(CLIENTS_DIR.glob("*.conf")) if CLIENTS_DIR.exists() else [])
+                    if f.exists()]
+    perms_ok = all(f.stat().st_mode & 0o077 == 0 for f in secret_files)
+    extra = [e for e in exposed_ports() if e[1] not in (ssh_port, wg_port)]
+
+    checks = [
+        (20, bool(pw) and pw.group(1) == "no", "SSH : connexion par mot de passe désactivée",
+         "SSH accepte les mots de passe (cible n°1 des robots)",
+         "Ajoute ta clé SSH (ssh-copy-id), puis « PasswordAuthentication no » dans /etc/ssh/sshd_config"),
+        (15, "status: active" in ufw, "Pare-feu UFW actif", "Pare-feu UFW inactif",
+         "sudo ufw enable (wg-wizard a déjà autorisé SSH et le VPN)"),
+        (15, f2b, "Fail2ban surveille SSH", "Fail2ban absent ou arrêté", "sudo wg-wizard harden"),
+        (10, bool(root) and root.group(1) != "yes", "SSH : root ne peut pas se connecter par mot de passe",
+         "SSH : root peut se connecter avec un mot de passe", "« PermitRootLogin prohibit-password » dans sshd_config"),
+        (10, auto, "Mises à jour de sécurité automatiques", "Pas de mises à jour automatiques",
+         "sudo wg-wizard harden"),
+        (10, not sec_updates, "Aucune mise à jour de sécurité en attente",
+         f"{len(sec_updates)} mise(s) à jour de sécurité en attente", "sudo apt update && sudo apt upgrade"),
+        (5, not reboot, "Aucun redémarrage en attente", "Un redémarrage est nécessaire (noyau mis à jour)",
+         "sudo reboot (le VPN redémarre tout seul)"),
+        (5, perms_ok, "Clés WireGuard lisibles par root uniquement", "Des fichiers de clés sont trop ouverts",
+         "sudo chmod 600 /etc/wireguard/*.conf /etc/wireguard/clients/*.conf"),
+        (5, not extra, "Aucun service inattendu exposé sur Internet",
+         "Services exposés : " + ", ".join(f"{p}/{proto} ({prog})" for proto, p, prog in extra[:5]),
+         "Vérifie que ces services doivent vraiment être publics, sinon ferme-les"),
+        (5, ssh_port != "22", f"SSH sur un port non standard ({ssh_port})", "SSH sur le port 22 (très scanné)",
+         "Optionnel : changer de port réduit le bruit des robots (pense à l'autoriser dans UFW avant)"),
+    ]
+    score = 0
+    advice = []
+    for points, passed, good, bad, tip in checks:
+        if passed:
+            score += points
+            ok(f"{good} " + _c("2", f"+{points}"))
+        else:
+            ko(f"{bad} " + _c("2", f"0/{points}"))
+            advice.append(tip)
+    grade = ("A", "Forteresse", "1;32") if score >= 90 else ("B", "Solide", "32") if score >= 75 \
+        else ("C", "Correct", "33") if score >= 50 else ("D", "À renforcer", "31")
+    print()
+    print("  " + _c("1", "SCORE ") + bar(score, 30) + " " + _c(grade[2], f"{score}/100 · {grade[0]} · {grade[1]}"))
+    if advice:
+        step("Pour gagner des points")
+        for i, tip in enumerate(advice, 1):
+            info(f"{i}. {tip}")
+
+
+def cmd_shield() -> None:
+    """Tentatives de connexion SSH des dernières 24 h et IP bloquées par Fail2ban."""
+    require_root()
+    step("Bouclier · attaques SSH des dernières 24 h")
+    status = run(["fail2ban-client", "status", "sshd"], mutating=False, check=False)
+    banned = set()
+    if status:
+        current = re.search(r"Currently banned:\s+(\d+)", status)
+        total = re.search(r"Total banned:\s+(\d+)", status)
+        ips = re.search(r"Banned IP list:\s*(.*)", status)
+        banned = set((ips.group(1) if ips else "").split())
+        ok(f"Fail2ban actif · {current.group(1) if current else 0} IP bloquée(s) en ce moment · "
+           f"{total.group(1) if total else 0} au total")
+    else:
+        warn("Fail2ban n'est pas actif : les robots peuvent essayer sans limite. Lance : sudo wg-wizard harden")
+
+    journal = run(["journalctl", "-u", "ssh", "-u", "sshd", "--since", "24 hours ago", "--no-pager", "-o", "cat"],
+                  mutating=False, check=False)
+    attempts = Counter()
+    for line in journal.splitlines():
+        if re.search(r"Failed password|Invalid user|authentication failure|Connection closed by invalid user",
+                     line):
+            match = re.search(r"from ([0-9a-fA-F.:]+) port", line) or re.search(r"rhost=([0-9a-fA-F.:]+)", line)
+            if match:
+                attempts[match.group(1)] += 1
+    if not attempts:
+        ok("Aucune tentative de connexion ratée sur 24 h.")
+    else:
+        warn(f"{sum(attempts.values())} tentative(s) ratée(s) depuis {len(attempts)} adresse(s) IP")
+        top = attempts.most_common(10)
+        peak = top[0][1]
+        print()
+        info(_c("1;94", f"{'ADRESSE IP':<40}{'ESSAIS':<8}{'':<22}STATUT"))
+        for ip, count in top:
+            status_txt = _c("1;32", "bloquée") if ip in banned else _c("33", "surveillée")
+            length = max(1, round(count / peak * 20))
+            info(f"{ip:<40}{count:<8}" + _c("31", "▇" * length) + " " * (22 - length) + status_txt)
+    if banned:
+        info(_c("2", "\n  Débloquer une IP (ex. la tienne) : sudo wg-wizard unban <ip>"))
+    info(_c("2", "Rappel : avec des clés SSH et les mots de passe désactivés, ces essais sont sans danger."))
+
+
+def cmd_unban(ip: str | None = None) -> None:
+    require_root()
+    ip = ip or ask("Adresse IP à débloquer")
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError:
+        raise WizardError("Adresse IP invalide.")
+    run(["fail2ban-client", "set", "sshd", "unbanip", ip])
+    ok(f"{ip} débloquée.")
+
+
+def cmd_speedtest() -> None:
+    """Mesure le débit Internet du serveur (le maximum que le VPN peut offrir)."""
+    step("Test de débit du serveur (via Cloudflare)")
+    if DRY_RUN:
+        print(_c("2", "  [simulation] téléchargement de 25 Mo et envoi de 10 Mo"))
+        return
+    base = "https://speed.cloudflare.com"
+    try:
+        pings = []
+        for _ in range(4):
+            start = time.time()
+            with urllib.request.urlopen(f"{base}/__down?bytes=0", timeout=5) as resp:
+                resp.read()
+            pings.append((time.time() - start) * 1000)
+        ok(f"Latence : {min(pings):.0f} ms")
+
+        size, got = 25_000_000, 0
+        start = time.time()
+        with urllib.request.urlopen(f"{base}/__down?bytes={size}", timeout=30) as resp:
+            while True:
+                chunk = resp.read(262144)
+                if not chunk:
+                    break
+                got += len(chunk)
+                rate = got / max(time.time() - start, 0.001)
+                sys.stdout.write(f"\r  [*] Téléchargement {bar(got / size * 100, 24)} {human_rate(rate):>12}")
+                sys.stdout.flush()
+        print()
+        ok(f"Téléchargement : {human_rate(got / (time.time() - start))}")
+
+        payload = os.urandom(10_000_000)
+        start = time.time()
+        req = urllib.request.Request(f"{base}/__up", data=payload, method="POST",
+                                     headers={"Content-Type": "application/octet-stream"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            resp.read()
+        ok(f"Envoi          : {human_rate(len(payload) / (time.time() - start))}")
+    except Exception as exc:
+        raise WizardError(f"Test impossible : {exc}")
+    info(_c("2", "Ton VPN ne pourra pas aller plus vite que ça (moins ~5 % de chiffrement)."))
+
+
+def cmd_logs() -> None:
+    require_root()
+    step("Journal du service VPN (40 dernières lignes)")
+    print(run(["journalctl", "-u", SERVICE, "-n", "40", "--no-pager", "-o", "short-iso"],
+              mutating=False, check=False) or "  (vide)")
+    step("État brut de WireGuard (wg show)")
+    print(run(["wg", "show", IFACE], mutating=False, check=False) or "  (interface inactive)")
+
+
+def os_name() -> str:
+    try:
+        text = Path("/etc/os-release").read_text()
+        match = re.search(r'^PRETTY_NAME="?([^"\n]+)"?', text, re.M)
+        return match.group(1) if match else "Linux"
+    except OSError:
+        return "Linux"
+
+
+def human_uptime(sec: int) -> str:
+    d, h, m = sec // 86400, sec % 86400 // 3600, sec % 3600 // 60
+    return f"{d} j {h} h" if d else f"{h} h {m} min"
+
+
+def server_panel() -> list[str]:
+    """Fiche du serveur façon neofetch."""
+    sysd = read_sys()
+    used, total = sysd["mem"]
+    dused, dtotal = sysd["disk"]
+    key = lambda k: _c("1;94", f"{k:<10}")  # noqa: E731
+    lines = [
+        key("hôte") + f"{os.uname().nodename} · {os_name()}",
+        key("noyau") + f"{os.uname().release} · actif depuis {human_uptime(sysd['uptime'])}",
+        key("charge") + bar(sysd["load"][0] / sysd["cpus"] * 100, 12)
+        + f" {sysd['load'][0]:.2f} ({sysd['cpus']} cœur{'s' if sysd['cpus'] > 1 else ''})",
+        key("mémoire") + bar(used / total * 100 if total else 0, 12) + f" {used // 1024} / {total // 1024} Mo",
+        key("disque") + bar(dused / dtotal * 100 if dtotal else 0, 12)
+        + f" {dused / 1e9:.1f} / {dtotal / 1e9:.1f} Go",
+    ]
+    if is_installed():
+        meta = load_meta()
+        active = run(["systemctl", "is-active", SERVICE], mutating=False, check=False) == "active"
+        peers = parse_peers(read_conf())
+        handshakes, _ = collect_stats()
+        now = time.time()
+        online = sum(1 for p in peers if p["enabled"] and now - handshakes.get(p["pubkey"], 0) < ONLINE_DELAY)
+        paused = sum(1 for p in peers if not p["enabled"])
+        lines.append(key("vpn") + (_c("1;32", "● actif") if active else _c("1;31", "● arrêté"))
+                     + f" · {meta.get('ENDPOINT')}:{meta.get('PORT')}/udp")
+        lines.append(key("appareils") + f"{len(peers)} · " + _c("32", f"{online} en ligne")
+                     + (f" · {paused} en pause" if paused else ""))
+    else:
+        lines.append(key("vpn") + _c("33", "○ pas encore installé"))
+    f2b = run(["fail2ban-client", "status", "sshd"], mutating=False, check=False)
+    banned = re.search(r"Currently banned:\s+(\d+)", f2b)
+    lines.append(key("bouclier") + (_c("1;32", "● fail2ban") + f" · {banned.group(1)} IP bloquée(s)"
+                                    if banned else _c("33", "○ inactif (menu Sécurité)")))
+    return lines
+
+
+def cmd_info() -> None:
+    print_banner()
+    box("SERVEUR", server_panel())
 
 
 def cmd_remove(name: str | None = None) -> None:
@@ -1250,6 +1877,11 @@ def cmd_uninstall() -> None:
         ok(f"Archive de sécurité : {archive}")
 
     run(["systemctl", "disable", "--now", SERVICE], check=False)
+    run(["systemctl", "disable", "--now", f"{EXPIRE_UNIT}.timer"], check=False)
+    for unit in (SYSTEMD_DIR / f"{EXPIRE_UNIT}.service", SYSTEMD_DIR / f"{EXPIRE_UNIT}.timer"):
+        if unit.exists() or DRY_RUN:
+            remove_path(unit)
+    run(["systemctl", "daemon-reload"], check=False)
     run(["ufw", "delete", "allow", f"{meta.get('PORT', DEFAULT_PORT)}/udp"], check=False)
     run(["ufw", "route", "delete", "allow", "in", "on", IFACE, "out", "on", meta.get("WAN", "eth0")],
         check=False)
@@ -1265,18 +1897,6 @@ def cmd_uninstall() -> None:
 # --------------------------------------------------------------------------
 
 
-def status_line() -> str:
-    if not is_installed():
-        return _c("33", "○ Le VPN n'est pas encore installé")
-    active = run(["systemctl", "is-active", SERVICE], mutating=False, check=False) == "active"
-    peers = parse_peers(read_conf())
-    handshakes, _ = collect_stats()
-    now = time.time()
-    online = sum(1 for p in peers if p["enabled"] and now - handshakes.get(p["pubkey"], 0) < ONLINE_DELAY)
-    state = _c("32", "● VPN en marche") if active else _c("31", "● VPN arrêté (choisis « Réparer »)")
-    return f"{state}  ·  {len(peers)} appareil(s)  ·  {online} connecté(s)"
-
-
 def run_action(action) -> None:
     try:
         action()
@@ -1287,79 +1907,105 @@ def run_action(action) -> None:
     pause()
 
 
-def more_menu() -> None:
-    options = [
-        ("Sauvegarder maintenant", cmd_backup),
-        ("Restaurer une sauvegarde", cmd_restore),
-        ("Protection renforcée (anti-piratage SSH, mises à jour auto)", cmd_harden),
-        ("Mettre à jour wg-wizard", cmd_update),
-        ("Désinstaller le VPN", cmd_uninstall),
-        ("Retour", None),
+def menu_sections() -> list[tuple[str, list[tuple[str, callable]]]]:
+    install = ("DÉMARRAGE", [
+        ("Installer le VPN (≈ 2 min, automatique)", cmd_install),
+        ("Tester le débit du serveur", cmd_speedtest),
+        ("Audit de sécurité du serveur", cmd_audit),
+    ])
+    if not is_installed() and not DRY_RUN:
+        return [install]
+    sections = [
+        ("APPAREILS", [
+            ("Ajouter un appareil", cmd_add),
+            ("Envoyer (QR / fichier / texte)", cmd_share),
+            ("Radar en direct", cmd_top),
+            ("Liste détaillée", cmd_list),
+            ("Pause / réactiver", cmd_toggle),
+            ("Renommer", cmd_rename),
+            ("Supprimer", cmd_remove),
+        ]),
+        ("SÉCURITÉ", [
+            ("Audit de sécurité /100", cmd_audit),
+            ("Bouclier : attaques SSH", cmd_shield),
+            ("Protection renforcée", cmd_harden),
+            ("Débloquer une IP", cmd_unban),
+        ]),
+        ("SYSTÈME", [
+            ("Diagnostic et réparation", cmd_doctor),
+            ("Test de débit", cmd_speedtest),
+            ("Journal du VPN", cmd_logs),
+            ("Sauvegarder", cmd_backup),
+            ("Restaurer une sauvegarde", cmd_restore),
+            ("Changer l'adresse publique", cmd_endpoint),
+            ("Mettre à jour wg-wizard", cmd_update),
+            ("Désinstaller", cmd_uninstall),
+        ]),
     ]
-    idx = choose("Plus d'options", [label for label, _ in options], default=len(options) - 1)
-    if options[idx][1]:
-        run_action(options[idx][1])
+    return ([("SIMULATION", install[1][:1])] if DRY_RUN else []) + sections
+
+
+def print_menu(sections) -> list:
+    actions = []
+    two_cols = term_width() >= 92
+    for title, items in sections:
+        print("\n  " + _c("1;94", "─[ ") + _c("1;37", title) + _c("1;94", " ]" + "─" * (40 - len(title))))
+        cells = []
+        for label, action in items:
+            actions.append(action)
+            cells.append(_c("1;94", "[") + _c("1;31", f"{len(actions):>2}") + _c("1;94", "] ") + label)
+        if two_cols:
+            for i in range(0, len(cells), 2):
+                print("  " + vpad(cells[i], 44) + (cells[i + 1] if i + 1 < len(cells) else ""))
+        else:
+            for cell in cells:
+                print("  " + cell)
+    print("\n  " + _c("1;94", "[") + _c("1;31", " 0") + _c("1;94", "] ") + "Quitter")
+    return actions
 
 
 def interactive_menu() -> None:
+    boot_sequence()
+    first = True
     while True:
-        print(_c("1;36", "\n  ╔═════════════════════════════════════════╗"))
-        print(_c("1;36", "  ║" + f"  wg-wizard {VERSION} · ton VPN WireGuard".ljust(41) + "║"))
-        print(_c("1;36", "  ╚═════════════════════════════════════════╝"))
+        if interactive() and _COLOR and not first:
+            print("\033[2J\033[H", end="")
+        first = False
+        print_banner()
         if DRY_RUN:
             warn("Mode simulation : rien ne sera modifié.")
         try:
-            info(status_line())
-        except WizardError:
-            pass
-        if is_installed() or DRY_RUN:
-            options = [
-                ("Ajouter un appareil (téléphone, PC, tablette...)", cmd_add),
-                ("Envoyer un appareil (QR code, fichier, copier-coller)", cmd_share),
-                ("Voir les appareils en direct", lambda: cmd_list(live=True)),
-                ("Mettre un appareil en pause", cmd_pause),
-                ("Réactiver un appareil en pause", cmd_resume),
-                ("Supprimer un appareil", cmd_remove),
-                ("Diagnostic et réparation automatique", cmd_doctor),
-                ("Plus d'options...", more_menu),
-            ]
-            if DRY_RUN:
-                options.insert(0, ("Installer le VPN (simulation)", cmd_install))
-        else:
-            options = [("Installer le VPN (environ 2 minutes, tout est automatique)", cmd_install)]
-        print()
-        for i, (label, _) in enumerate(options, 1):
-            info(f"{i}. {label}")
-        info("0. Quitter")
-        choice = ask("Ton choix")
+            box("SERVEUR", server_panel())
+        except WizardError as exc:
+            warn(str(exc))
+        actions = print_menu(menu_sections())
+        choice = kali_prompt()
         if choice == "":
             if not interactive():
                 return
-            if not is_installed():
+            if not is_installed() and not DRY_RUN:
                 choice = "1"
-        if choice in ("0", "q", "Q"):
-            return
-        if choice.isdigit() and 1 <= int(choice) <= len(options):
-            action = options[int(choice) - 1][1]
-            if action is more_menu:
-                try:
-                    more_menu()
-                except WizardError as exc:
-                    ko(str(exc))
             else:
-                run_action(action)
+                continue
+        if choice.lower() in ("0", "q", "quit", "exit"):
+            print(_c("2", "  À plus. Ton tunnel continue de tourner."))
+            return
+        if choice.isdigit() and 1 <= int(choice) <= len(actions):
+            run_action(actions[int(choice) - 1])
         else:
             warn("Choix invalide.")
+            pause()
 
 
 def main() -> int:
-    global DRY_RUN
+    global DRY_RUN, NO_ANIM
     parser = argparse.ArgumentParser(
         prog="wg-wizard",
         description="Ton VPN WireGuard en une commande. Sans argument : menu guidé.")
     parser.add_argument("--dry-run", action="store_true", help="simuler sans rien modifier")
+    parser.add_argument("--no-anim", action="store_true", help="pas d'animation au démarrage")
     parser.add_argument("--version", action="version", version=f"wg-wizard {VERSION}")
-    sub = parser.add_subparsers(dest="command")
+    sub = parser.add_subparsers(dest="command", metavar="COMMANDE")
 
     p = sub.add_parser("install", help="installer le VPN")
     p.add_argument("--auto", action="store_true", help="aucune question, tout par défaut")
@@ -1373,10 +2019,11 @@ def main() -> int:
     p.add_argument("names", nargs="*", metavar="NOM")
     p.add_argument("--split", action="store_true", help="accès au réseau VPN uniquement")
     p.add_argument("--full", action="store_true", help="tout le trafic par le VPN (défaut)")
+    p.add_argument("--expire", metavar="DURÉE", help="accès temporaire : 30m, 2h, 3j, 2sem")
 
     for cmd, helptext in (("share", "envoyer un profil"), ("qr", "afficher le QR code"),
                           ("pause", "mettre en pause"), ("resume", "réactiver"),
-                          ("remove", "supprimer un appareil")):
+                          ("toggle", "basculer pause / actif"), ("remove", "supprimer un appareil")):
         p = sub.add_parser(cmd, help=helptext)
         p.add_argument("name", nargs="?", metavar="NOM")
         if cmd == "share":
@@ -1384,30 +2031,48 @@ def main() -> int:
             p.add_argument("--text", dest="how", action="store_const", const="text")
             p.add_argument("--file", dest="how", action="store_const", const="file")
 
+    p = sub.add_parser("rename", help="renommer un appareil")
+    p.add_argument("old", nargs="?", metavar="NOM")
+    p.add_argument("new", nargs="?", metavar="NOUVEAU")
+    p = sub.add_parser("endpoint", help="changer l'adresse publique des profils")
+    p.add_argument("address", nargs="?", metavar="ADRESSE")
+    p = sub.add_parser("unban", help="débloquer une IP bannie par Fail2ban")
+    p.add_argument("ip", nargs="?", metavar="IP")
     p = sub.add_parser("list", help="voir les appareils")
-    p.add_argument("--live", action="store_true", help="rafraîchissement en direct")
+    p.add_argument("--live", action="store_true", help="radar en direct")
     p = sub.add_parser("doctor", help="diagnostic")
     p.add_argument("--fix", action="store_true", default=None, help="réparer automatiquement")
-    for cmd, helptext in (("harden", "protection renforcée"), ("backup", "sauvegarder"),
+    for cmd, helptext in (("top", "radar en direct"), ("audit", "audit de sécurité /100"),
+                          ("shield", "attaques SSH et IP bloquées"), ("speedtest", "débit du serveur"),
+                          ("logs", "journal du VPN"), ("info", "fiche du serveur"),
+                          ("harden", "protection renforcée"), ("backup", "sauvegarder"),
                           ("restore", "restaurer"), ("update", "mettre à jour"),
-                          ("uninstall", "désinstaller")):
+                          ("uninstall", "désinstaller"), ("expire-check", "usage interne (minuterie)")):
         sub.add_parser(cmd, help=helptext)
 
     args = parser.parse_args()
     DRY_RUN = args.dry_run
+    NO_ANIM = NO_ANIM or args.no_anim
 
     actions = {
         "install": lambda: cmd_install(
             auto=args.auto, endpoint=args.endpoint, port=args.port, dns=args.dns,
             import_path=args.import_wg_easy, security=False if args.no_security else None),
-        "add": lambda: cmd_add(args.names, False if args.split else (True if args.full else None)),
+        "add": lambda: cmd_add(args.names, False if args.split else (True if args.full else None),
+                               args.expire),
         "share": lambda: cmd_share(args.name, args.how),
         "qr": lambda: cmd_share(args.name, "qr"),
         "pause": lambda: cmd_pause(args.name),
         "resume": lambda: cmd_resume(args.name),
+        "toggle": lambda: cmd_toggle(args.name),
         "remove": lambda: cmd_remove(args.name),
+        "rename": lambda: cmd_rename(args.old, args.new),
+        "endpoint": lambda: cmd_endpoint(args.address),
+        "unban": lambda: cmd_unban(args.ip),
         "list": lambda: cmd_list(args.live),
         "doctor": lambda: cmd_doctor(args.fix),
+        "top": cmd_top, "audit": cmd_audit, "shield": cmd_shield, "speedtest": cmd_speedtest,
+        "logs": cmd_logs, "info": cmd_info, "expire-check": cmd_expire_check,
         "harden": cmd_harden, "backup": cmd_backup, "restore": cmd_restore,
         "update": cmd_update, "uninstall": cmd_uninstall,
     }

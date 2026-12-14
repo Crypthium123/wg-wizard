@@ -1,174 +1,182 @@
-# wg-wizard
+# wg-wizard Pro
 
-**Ton propre VPN WireGuard en une commande, sans rien connaître à Linux.**
+[![tests](https://github.com/Crypthium123/wg-wizard/actions/workflows/tests.yml/badge.svg)](https://github.com/Crypthium123/wg-wizard/actions/workflows/tests.yml)
+![Python](https://img.shields.io/badge/python-3.10%20%E2%86%92%203.13-blue)
+![Dépendances](https://img.shields.io/badge/d%C3%A9pendances-aucune-brightgreen)
+![Licence](https://img.shields.io/badge/licence-MIT-lightgrey)
 
-wg-wizard installe et administre un serveur VPN WireGuard sur un VPS Debian ou Ubuntu. Tout passe par un menu guidé en français : pas de fichier de configuration à éditer, pas de commande à retenir.
+**Déployer, superviser et documenter un VPN WireGuard d'entreprise en une commande.**
 
-L'outil est écrit en Python 3, n'utilise que la bibliothèque standard et pilote directement WireGuard (`wireguard-tools`), sans conteneur intermédiaire.
+wg-wizard installe et administre un serveur VPN WireGuard sur un VPS Debian ou Ubuntu : installation guidée, gestion des appareils, supervision en continu, alertes, quotas, audit de sécurité noté, journal d'audit et rapport mensuel prêt à remettre à un client. Un seul fichier Python, aucune dépendance externe, aucun conteneur.
 
-## Installation en 30 secondes
+![Terminal : menu, radar, statistiques, audit](docs/apercu.png)
 
-Connecte-toi à ton serveur en SSH, puis colle cette ligne :
+## Installation
+
+Sur le serveur, en SSH :
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Crypthium123/wg-wizard/main/install.sh | sudo bash
 ```
 
-Choisis **Express** et c'est fini. Ensuite, pour tout gérer :
+Choisissez **Express** : logiciels, routage, pare-feu, clés, service, protection SSH et agent de supervision sont configurés automatiquement. Ensuite :
 
 ```bash
 sudo wg-wizard
 ```
 
-![Aperçu de wg-wizard dans le terminal : menu, radar, statistiques et audit](docs/apercu.png)
+Installation sans aucune question (provisioning, scripts) : `... | sudo bash -s -- install --auto`
 
-![Tableau de bord web de wg-wizard](docs/web.png)
+> Pour relire le code avant exécution : `git clone https://github.com/Crypthium123/wg-wizard.git && cd wg-wizard && sudo python3 wg_wizard.py`
 
-> Tu préfères lire le script avant de l'exécuter ? `git clone https://github.com/Crypthium123/wg-wizard.git && cd wg-wizard && sudo python3 wg_wizard.py`
+## Fonctionnalités
 
-## Les fonctions phares
+### Exploitation
 
-| Fonction | Commande | Ce que ça fait |
-|---|---|---|
-| Agent automatique | (installé d'office) | Chaque minute : relance le VPN s'il tombe, coupe les accès expirés, enregistre la consommation, applique les quotas, envoie les alertes |
-| Alertes sur téléphone | `notify` | Via l'appli gratuite ntfy (sans compte) ou un salon Discord : appareil connecté / déconnecté, VPN relancé, quota atteint, accès expiré |
-| Tableau de bord web | `web` | Page privée, en lecture seule, qui écoute sur 127.0.0.1 uniquement : on l'ouvre via un tunnel SSH avec un lien secret qui change à chaque lancement |
-| Statistiques | `stats [--days 30]` | Consommation par appareil et par jour (90 jours d'historique), total du mois, total du serveur |
-| Quota mensuel | `quota NOM 50` | Au-delà de 50 Go dans le mois, l'appareil est mis en pause ; il est réactivé automatiquement le 1er |
-| Isolation | `isolate on` | Les appareils accèdent à Internet et au serveur, mais ne se voient pas entre eux (idéal pour des invités) |
-| Migration | `export` puis `install --from-backup` | Déménage le VPN sur un autre serveur en gardant toutes les clés, les quotas, les alertes et l'historique |
-| MTU | `mtu` | Mesure la taille de paquet maximale du réseau du serveur et l'applique aux profils si nécessaire |
-| Radar en direct | `top` | Débit montant et descendant de chaque appareil, mini-graphique d'activité, ping, IP réelle de connexion, charge CPU et RAM du serveur |
-| Audit de sécurité | `audit` | 10 contrôles notés sur 100 (SSH, pare-feu, Fail2ban, mises à jour, ports exposés, droits des clés...) avec les corrections à appliquer |
-| Bouclier | `shield` | Tentatives de connexion SSH des dernières 24 h, classées par IP, et IP bloquées par Fail2ban ; `unban IP` pour débloquer |
-| Accès temporaires | `add invite --expire 2h` | L'appareil est mis en pause automatiquement à l'échéance (minuterie systemd toutes les 5 min) |
-| Pause / reprise | `toggle NOM` | Couper un appareil sans perdre son profil |
-| Renommer | `rename NOM NOUVEAU` | Sans reconnexion |
-| Changer d'adresse | `endpoint ADRESSE` | Met à jour tous les profils si l'IP du serveur change |
-| Test de débit | `speedtest` | Latence et débit de téléchargement du serveur, via les fichiers de test publics d'OVH ou de Hetzner |
-| Fiche serveur | `info` | Système, noyau, uptime, charge, mémoire, disque, état du VPN et du bouclier |
-| Journal | `logs` | Journal du service et état brut de `wg show` |
-
-L'animation de démarrage se désactive avec `--no-anim` ou `WG_WIZARD_FAST=1`, les couleurs avec `NO_COLOR=1`.
-
-## Brancher un appareil
-
-| Appareil | Ce que tu fais |
+| | |
 |---|---|
-| Téléphone, tablette | Menu « Ajouter un appareil », puis dans l'appli WireGuard : **+** > **Scanner un QR code** |
-| PC Windows, Mac, Linux | Menu « Envoyer un appareil » > **Texte à copier-coller** (WireGuard > Ajouter un tunnel vide) ou **Fichier** (wg-wizard affiche la commande `scp` exacte et supprime la copie du serveur après le téléchargement) |
+| **Appareils** | Ajout unitaire ou en masse (CSV), QR code, profil en copier-coller ou en fichier, pause / reprise, renommage, suppression, accès temporaires (`--expire 24h`) |
+| **Sans coupure** | Les modifications sont appliquées avec `wg syncconf` : les autres utilisateurs restent connectés |
+| **Quotas** | Limite mensuelle par appareil ; mise en pause automatique au-delà, réactivation le 1er du mois |
+| **Isolation** | Les appareils accèdent à Internet et au serveur sans se voir entre eux (invités, prestataires) |
+| **Migration** | `export` puis `install --from-backup` : changement de serveur en conservant clés, quotas, alertes et historique |
+| **Reprise de wg-easy** | Détection automatique et reprise des appareils existants, sans reconfigurer les postes |
 
-Chaque appareil doit avoir son propre profil : deux appareils qui utilisent le même fichier se déconnectent l'un l'autre en boucle.
+### Supervision
 
-## Ce qui est automatique
-
-| Étape | Traitement |
+| | |
 |---|---|
-| Détection | IPv4 publique, interface de sortie, port SSH en cours d'utilisation, ancienne installation wg-easy |
-| Logiciels | `wireguard`, `wireguard-tools`, `iptables`, `qrencode`, `ufw` |
-| Routage | `net.ipv4.ip_forward=1` permanent, NAT (`MASQUERADE`) dans `PostUp` / `PostDown` |
-| Pare-feu | SSH autorisé **avant** l'activation d'UFW, port UDP du VPN ouvert, règle `ufw route` pour le transit |
-| Cryptographie | Paire de clés Curve25519 et clé pré-partagée par appareil |
-| Adressage | Prochaine adresse libre dans `10.8.0.0/24` (les adresses libérées sont réutilisées) |
-| Changements | `wg syncconf` : ajouter, mettre en pause ou supprimer un appareil ne coupe pas les autres |
-| Sécurité (option, activée en Express) | Fail2ban sur SSH (5 essais ratés = 1 h de blocage) et mises à jour de sécurité automatiques |
-| Sauvegardes | Archive automatique avant chaque modification (30 dernières gardées) |
+| **Agent** | Toutes les minutes : relance du VPN en cas d'arrêt, mesure de disponibilité, statistiques, quotas, expirations, sauvegarde quotidienne |
+| **Alertes** | Téléphone (ntfy) ou Discord : connexion / déconnexion d'un appareil, relance du service, panne, quota atteint, accès expiré |
+| **Radar** | `top` : débit par appareil, activité, ping, IP de connexion, charge du serveur, en temps réel |
+| **Tableau de bord web** | Lecture seule, écoute sur `127.0.0.1` uniquement, accès par tunnel SSH et jeton aléatoire |
+| **Statistiques** | Consommation par appareil et par jour, 90 jours d'historique |
+| **Intégrations** | `metrics` (format Prometheus, aussi exposé par le tableau de bord), `list --json`, `history --json` |
 
-## Toutes les commandes
+![Tableau de bord web](docs/web.png)
+
+### Sécurité et conformité
+
+| | |
+|---|---|
+| **Audit noté /100** | 10 contrôles (SSH, pare-feu, Fail2ban, mises à jour, ports exposés, droits des clés...) avec les corrections à appliquer |
+| **Bouclier** | Tentatives d'intrusion SSH sur 24 h, classées par IP, IP bannies, déblocage |
+| **Durcissement** | Fail2ban (backend systemd, compatible Debian 12/13) et mises à jour de sécurité automatiques |
+| **Journal d'audit** | Chaque action d'administration est tracée (date, administrateur, action, détail) dans un journal en ajout seul |
+| **Sauvegardes** | Avant chaque modification + quotidienne, restauration en une commande |
+
+### Rapport mensuel client
+
+`sudo wg-wizard report` génère un rapport HTML autonome, imprimable en PDF, à vos couleurs (`brand "Votre société"`) : disponibilité, trafic quotidien, état des appareils, audit de sécurité et recommandations, incidents et journal des actions.
+
+![Rapport mensuel](docs/report.png)
+
+## Commandes
 
 ```text
-sudo wg-wizard                          menu guidé
-sudo wg-wizard install                  installation (Express ou Personnalisé)
-sudo wg-wizard install --auto           installation sans aucune question
-sudo wg-wizard add tel pc tablette      ajouter plusieurs appareils d'un coup (--split : réseau VPN seulement)
-sudo wg-wizard add invite --expire 24h  accès temporaire (30m, 2h, 3j, 2sem)
-sudo wg-wizard share pc [--qr|--text|--file]
-sudo wg-wizard list                     appareils, état, expiration, volumes échangés
-sudo wg-wizard top                      radar en direct
-sudo wg-wizard pause | resume | toggle pc
-sudo wg-wizard rename pc pc-bureau      renommer
-sudo wg-wizard remove pc                supprimer un appareil
-sudo wg-wizard audit                    audit de sécurité noté sur 100
-sudo wg-wizard shield                   attaques SSH des dernières 24 h
-sudo wg-wizard unban 1.2.3.4            débloquer une IP
-sudo wg-wizard speedtest                débit du serveur
-sudo wg-wizard info | logs              fiche du serveur / journal du VPN
-sudo wg-wizard endpoint vpn.exemple.fr  changer l'adresse publique des profils
-sudo wg-wizard stats --days 30          consommation jour par jour
-sudo wg-wizard quota pc 50              quota mensuel en Go (0 = illimité)
-sudo wg-wizard notify [ntfy|discord|events|test|off]
-sudo wg-wizard web [--port 8088]        tableau de bord web (via tunnel SSH)
-sudo wg-wizard isolate on|off           isolation entre appareils
-sudo wg-wizard mtu                      taille de paquet idéale
-sudo wg-wizard export                   archive pour déménager le VPN
-sudo wg-wizard install --from-backup /root/wg-wizard-migration-....tar.gz
-sudo wg-wizard doctor [--fix]           diagnostic + réparation automatique
-sudo wg-wizard harden                   activer la protection renforcée après coup
-sudo wg-wizard backup | restore         sauvegarder / revenir en arrière
-sudo wg-wizard update                   mettre à jour wg-wizard
-sudo wg-wizard uninstall                désinstaller proprement (archive de sécurité dans /root)
-wg-wizard --dry-run <commande>          simulation sur n'importe quelle machine, sans root
+sudo wg-wizard                              menu guidé
+sudo wg-wizard install [--auto]             installation (--from-backup ARCHIVE, --import-wg-easy FICHIER)
+
+Appareils
+  add NOM [NOM...] [--expire 24h] [--split]  ajouter
+  import-csv equipe.csv                      ajout en masse (nom;quota_go;durée)
+  share NOM [--qr|--text|--file]             distribuer un profil
+  export-profiles                            archive de tous les profils + QR codes PNG
+  list [--json] | top                        état / radar en direct
+  pause | resume | toggle | rename | remove  cycle de vie
+  quota NOM 50                               quota mensuel en Go (0 = illimité)
+
+Supervision
+  stats [--days 30] | web [--port 8088]      statistiques / tableau de bord
+  notify [ntfy|discord|events|test|off]      alertes
+  metrics                                    métriques Prometheus
+  report [--month AAAA-MM]                   rapport mensuel HTML
+  history [-n 50] [--json]                   journal d'audit
+
+Sécurité
+  audit | shield | unban IP | harden | isolate on|off
+
+Système
+  doctor [--fix] | speedtest | logs | info | mtu
+  backup | restore | export | endpoint ADRESSE | brand NOM | update | uninstall
+
+wg-wizard --dry-run <commande>              simulation : affiche tout sans rien modifier
 ```
 
-Le programme se relance tout seul avec `sudo` si tu oublies de le taper. Les noms d'appareils sont nettoyés automatiquement : « Téléphone de Paul » devient `Telephone-de-Paul`.
+### Format CSV
 
-## Venir de wg-easy (Docker) sans rien reconfigurer
-
-Si wg-easy (v14 ou antérieure) tourne sur le serveur, l'installation le détecte et propose de **reprendre ses appareils** : clé du serveur, clés des clients, adresses, appareils désactivés et port sont conservés. Les téléphones et PC déjà configurés se reconnectent tout seuls, sans scanner de nouveau QR code.
-
-wg-wizard arrête le conteneur (après confirmation) pour libérer le port ; le dossier de wg-easy n'est jamais supprimé, donc un retour en arrière reste possible. Chemin manuel :
-
-```bash
-sudo wg-wizard install --import-wg-easy /chemin/vers/wg-easy/config/wg0.json
+```csv
+nom;quota;duree
+Jean Dupont;50;
+stagiaire;10;30j
+compta;;
 ```
 
-## Mode Personnalisé
-
-- **Port** : `51820` par défaut. Si un réseau (école, entreprise, hôtel) bloque le VPN, choisis `443`.
-- **DNS des appareils** : Cloudflare (rapide), Quad9 (bloque les sites malveillants) ou AdGuard (bloque publicités et pisteurs).
-- **Adresse du serveur** : IPv4 ou nom de domaine (utile avec une IP dynamique).
+Séparateur `;` ou `,`, en-tête facultatif, quota en Go, durée facultative (`30m`, `2h`, `30j`, `2sem`). Le fichier est entièrement validé avant toute création.
 
 ## Fichiers créés sur le serveur
 
 ```text
-/etc/wireguard/wg0.conf               configuration du serveur et des appareils (600)
-/etc/wireguard/wg-wizard.env          paramètres mémorisés (adresse, port, DNS, clé publique)
-/etc/wireguard/clients/<nom>.conf     profils des appareils (600, contiennent une clé privée)
-/etc/wireguard/backups/               archives .tar.gz horodatées
-/etc/sysctl.d/99-wg-wizard.conf       routage IPv4 permanent
-/etc/fail2ban/jail.d/wg-wizard.local  protection SSH (si activée)
-/usr/local/sbin/wg-wizard             la commande elle-même
-/etc/wireguard/wg-wizard-state.json   statistiques de consommation et état de l'agent (600)
-/etc/systemd/system/wg-wizard-agent.*   agent lancé chaque minute
+/etc/wireguard/wg0.conf                 configuration du serveur et des appareils (600)
+/etc/wireguard/wg-wizard.env            paramètres (adresse, port, DNS, marque, alertes)
+/etc/wireguard/wg-wizard-state.json     statistiques, disponibilité, incidents (600)
+/etc/wireguard/clients/<nom>.conf       profils (600, contiennent une clé privée)
+/etc/wireguard/backups/                 30 dernières sauvegardes (.tar.gz)
+/var/log/wg-wizard/audit.log            journal d'audit, JSON Lines (600)
+/etc/systemd/system/wg-wizard-agent.*   agent de supervision (chaque minute)
+/etc/sysctl.d/99-wg-wizard.conf         routage IPv4
+/etc/fail2ban/jail.d/wg-wizard.local    protection SSH
+/usr/local/sbin/wg-wizard               la commande
 ```
 
 ## Choix de conception
 
-- **Tunnel complet par défaut** : `AllowedIPs = 0.0.0.0/0, ::/0`. Le serveur ne route pas l'IPv6 : le trafic IPv6 entre dans le tunnel et y est abandonné, ce qui empêche toute fuite de l'adresse IPv6 réelle ; les applications basculent en IPv4.
-- **Tableau de bord web sans exposition** : il écoute sur `127.0.0.1`, on y accède par `ssh -L`, l'URL contient un jeton aléatoire, la page est en lecture seule et envoie des en-têtes de sécurité stricts (CSP, anti-iframe, pas de cache).
-- **Alertes** : rien n'est envoyé tant que tu ne les actives pas. Avec ntfy, le nom du sujet est généré au hasard et sert de mot de passe.
-- **Statistiques fiables** : l'agent stocke les compteurs par clé publique (un renommage ne casse pas l'historique) et gère la remise à zéro des compteurs au redémarrage.
-- **Accès temporaires** : l'échéance est notée dans le bloc de l'appareil (`# EXPIRE <horodatage>`). À l'expiration, l'appareil est mis en pause, pas supprimé ; le réactiver retire l'échéance.
-- **Pause sans suppression** : les lignes de l'appareil sont commentées dans `wg0.conf` (`#~`), donc ignorées par WireGuard, mais gardées pour une réactivation instantanée.
-- **Entrées contrôlées** : interface réseau, noms d'appareils, ports, DNS et fichiers de sauvegarde restaurés sont validés avant usage.
-- **Droits des fichiers** : créés directement en `600` (dossiers `700`), sans fenêtre de lecture intermédiaire.
-- **Pas de verrouillage SSH** : le port SSH est détecté (`SSH_CONNECTION`, `sshd -T`, puis `ss`) et autorisé avant l'activation d'UFW. La connexion par mot de passe n'est jamais désactivée automatiquement : `doctor` le conseille seulement.
-- **Pas de serveur de téléchargement** : un profil contient une clé privée. Il passe par QR code, par la session SSH (copier-coller) ou par `scp`, jamais par un lien HTTP.
-- **Mises à jour vérifiées** : `update` et `install.sh` refusent un fichier téléchargé qui n'est pas du Python valide.
+- **Aucune dépendance** : bibliothèque standard Python et outils système (`wireguard-tools`, `iptables`, `ufw`, `qrencode`). Le code tient dans un seul fichier lisible et auditable.
+- **Rien n'est exposé en plus** : seul le port UDP de WireGuard est ouvert ; le tableau de bord écoute en local et s'utilise par tunnel SSH. Pas de serveur de téléchargement de profils.
+- **Pas de verrouillage** : le port SSH est détecté et autorisé avant l'activation du pare-feu. La connexion par mot de passe n'est jamais désactivée automatiquement : l'audit la signale.
+- **Entrées validées** : noms, interfaces, ports, DNS, durées, quotas, URL d'alerte, archives restaurées (protection contre les chemins piégés).
+- **Fichiers sensibles en 600** dès leur création (`umask 077`), sans fenêtre de lecture intermédiaire.
+- **Défense en profondeur** : métadonnées de l'hébergeur bloquées depuis le VPN, archives reconstruites champ par champ, aucune écriture à travers un lien symbolique, `PATH` système imposé. Détail complet et limites assumées dans [SECURITY.md](SECURITY.md).
+- **Tunnel complet** : `AllowedIPs = 0.0.0.0/0, ::/0`. Le serveur ne route pas l'IPv6 : il est abandonné dans le tunnel, ce qui empêche toute fuite de l'adresse IPv6 réelle.
+- **Statistiques robustes** : indexées par clé publique (un renommage ne casse pas l'historique), tolérantes aux redémarrages.
 
-## Limites actuelles
+## Données personnelles (RGPD)
 
-- IPv4 uniquement côté serveur.
-- Une seule interface (`wg0`) et un seul sous-réseau (`10.8.0.0/24`, soit 253 appareils).
-- Distributions basées sur `apt` uniquement.
-- Reprise wg-easy : versions 14 et antérieures (fichier `wg0.json`). La v15 stocke ses données dans une base SQLite, non lue.
+Si vous administrez le VPN pour le compte de tiers, vous êtes responsable du traitement de ces données :
 
-## Dépannage express
+| Donnée | Où | Conservation |
+|---|---|---|
+| Volumes échangés par appareil et par jour | `wg-wizard-state.json` | 90 jours |
+| Adresse IP publique de connexion d'un appareil | uniquement dans les alertes de connexion, si activées | selon le service d'alerte (ntfy, Discord) |
+| Actions des administrateurs | `audit.log` | illimitée (à purger selon votre politique) |
+| IP des tentatives d'intrusion SSH | journal système, Fail2ban | selon la configuration du système |
 
-1. `sudo wg-wizard doctor --fix` corrige seul les problèmes courants (service arrêté, routage, pare-feu, conflit avec wg-easy).
-2. Un appareil ne se connecte jamais ? Ouvre le port UDP dans le **pare-feu du panneau de ton hébergeur** (OVH, Oracle Cloud, AWS...).
-3. Depuis un appareil connecté : `curl -4 ifconfig.me` doit afficher l'IP du serveur, `curl -6 ifconfig.me` doit échouer.
+wg-wizard n'enregistre ni l'historique de navigation, ni les sites visités. Les alertes de connexion peuvent être coupées (`notify events`) si vous ne souhaitez pas transmettre d'adresses IP à un service tiers.
+
+## Qualité
+
+```bash
+bash tests/run_all.sh
+```
+
+La suite de tests simule entièrement le système (aucun droit root, rien n'est modifié) : installation, appareils, expiration, quotas et changement de mois, agent, alertes, isolation, migration, reprise wg-easy, import CSV, journal d'audit, rapport, métriques et tableau de bord web.
+
+`tests/test_securite.py` vérifie chaque protection : archive de migration piégée, fichier wg-easy non fiable, lien symbolique, DNS rebinding et jeton du tableau de bord, injection dans le journal, validation des entrées, droits des fichiers, blocage des métadonnées. L'analyse statique [Bandit](https://bandit.readthedocs.io/) complète les tests. Tout tourne automatiquement sur GitHub Actions pour Python 3.10 à 3.13.
+
+## Limites
+
+- IPv4 uniquement côté serveur ; une interface (`wg0`) et un sous-réseau (`10.8.0.0/24`, 253 appareils).
+- Distributions basées sur `apt`.
+- Un seul serveur par installation (pas de console multi-serveurs).
+- Reprise wg-easy : versions 14 et antérieures (`wg0.json`).
+
+## Dépannage
+
+1. `sudo wg-wizard doctor --fix` corrige les problèmes courants.
+2. Un appareil ne se connecte jamais : ouvrez le port UDP dans le **pare-feu du panneau de l'hébergeur**.
+3. Depuis un appareil connecté : `curl -4 ifconfig.me` doit afficher l'IP du serveur ; `curl -6 ifconfig.me` doit échouer.
+4. Alertes ntfy absentes sur iPhone alors que les messages arrivent dans l'appli : problème connu de l'appli iOS ; supprimez puis recréez l'abonnement, ou utilisez Discord.
 
 ## Licence
 
-MIT
+[MIT](LICENSE). Logiciel fourni « tel quel », sans garantie. Voir aussi [SECURITY.md](SECURITY.md) et [CHANGELOG.md](CHANGELOG.md).

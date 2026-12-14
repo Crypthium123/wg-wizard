@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-wg-wizard 4 : ton VPN WireGuard en une commande, sans rien connaître à Linux.
+wg-wizard 5 Pro : ton VPN WireGuard en une commande, sans rien connaître à Linux.
 
 Cible : serveur Debian / Ubuntu (apt). Aucune dépendance Python externe.
 
@@ -30,6 +30,12 @@ Commandes directes :
     wg-wizard isolate on|off             empêcher les appareils de se voir entre eux
     wg-wizard export                     déménager le VPN sur un autre serveur
     wg-wizard mtu                        trouver la taille de paquet idéale
+    wg-wizard report [--month AAAA-MM]   rapport mensuel HTML (disponibilité, trafic, sécurité)
+    wg-wizard history                    journal d'audit des actions d'administration
+    wg-wizard import-csv FICHIER         créer des appareils en masse
+    wg-wizard export-profiles            archive de tous les profils + QR codes PNG
+    wg-wizard brand "Société"            marque blanche
+    wg-wizard metrics / list --json      sorties machine (Prometheus, JSON)
     wg-wizard doctor [--fix]             diagnostic et réparation automatique
     wg-wizard harden                     protection renforcée (Fail2ban, mises à jour auto)
     wg-wizard backup / restore           sauvegarder / restaurer
@@ -41,6 +47,9 @@ Commandes directes :
 from __future__ import annotations
 
 import argparse
+import csv
+import html as html_lib
+import io
 import http.server
 import secrets
 import random
@@ -61,7 +70,7 @@ from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "4.0.0"
+VERSION = "5.0.0"
 
 # --------------------------------------------------------------------------
 # Constantes
@@ -85,6 +94,7 @@ SYSTEMD_DIR = Path("/etc/systemd/system")
 EXPIRE_UNIT = "wg-wizard-expire"   # ancienne minuterie (v3), remplacée par l'agent
 AGENT_UNIT = "wg-wizard-agent"
 STATE_FILE = WG_DIR / "wg-wizard-state.json"
+AUDIT_LOG = Path("/var/log/wg-wizard/audit.log")
 
 SUBNET = ipaddress.ip_network("10.8.0.0/24")
 SERVER_IP = "10.8.0.1"
@@ -237,7 +247,9 @@ def print_banner() -> None:
             print("  " + _rgb(rgb, line, bold=True))
     else:
         print("  " + _rgb(GRADIENT[0], "▌ W G - W I Z A R D ▐", bold=True))
-    print("  " + _c("2", f"v{VERSION} · by Crypthium · ") + _c("3;36", random.choice(TAGLINES)))
+    brand = get_brand()
+    credit = f"v{VERSION} Pro · " + (f"géré par {brand} · " if brand else "by Crypthium · ")
+    print("  " + _c("2", credit) + _c("3;36", random.choice(TAGLINES)))
 
 
 def boot_sequence() -> None:
@@ -501,9 +513,29 @@ def find_wg_easy_json() -> Path | None:
                     "/root/.wg-easy/wg0.json", "/home/*/.wg-easy/wg0.json"):
         candidates += sorted(Path("/").glob(pattern.lstrip("/")))
     for path in candidates:
-        if path.is_file():
+        if path.is_file() and trusted_root_file(path):
             return path
     return None
+
+
+def trusted_root_file(path: Path) -> bool:
+    """Vrai si le fichier et tous ses dossiers parents appartiennent à root et ne sont modifiables par
+    personne d'autre (un dossier « sticky » comme /tmp est toléré en parent). Un utilisateur local ne peut
+    donc pas y glisser ou remplacer un fichier piégé."""
+    try:
+        current = path.resolve(strict=True)
+    except OSError:
+        return False
+    for item in [current] + list(current.parents):
+        try:
+            st = item.lstat()
+        except OSError:
+            return False
+        if st.st_uid != 0:
+            return False
+        if st.st_mode & 0o022 and not (item != current and st.st_mode & 0o1000):
+            return False
+    return True
 
 
 def load_wg_easy(path: Path) -> dict:
@@ -690,6 +722,9 @@ def render_server_conf(private_key: str, port: int, wan: str, isolate: bool = Fa
         f"iptables -D FORWARD -o {IFACE} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; "
         f"iptables -t nat -D POSTROUTING -s {SUBNET} -o {wan} -j MASQUERADE"
     )
+    # Les appareils ne doivent jamais joindre le service de métadonnées de l'hébergeur (169.254.169.254)
+    up += f"; iptables -I FORWARD 1 -i {IFACE} -d 169.254.0.0/16 -j DROP"
+    down += f"; iptables -D FORWARD -i {IFACE} -d 169.254.0.0/16 -j DROP"
     if isolate:  # insérée en dernier donc placée en tête : appareil -> appareil bloqué
         up += f"; iptables -I FORWARD 1 -i {IFACE} -o {IFACE} -j DROP"
         down += f"; iptables -D FORWARD -i {IFACE} -o {IFACE} -j DROP"
@@ -858,9 +893,14 @@ def cmd_install(auto: bool = False, endpoint: str | None = None, port: int | Non
         found = find_wg_easy_json()
         if found:
             info(f"Une installation wg-easy a été trouvée : {found}")
-            if auto or confirm("Reprendre ses appareils ? Ils continueront de marcher sans rien reconfigurer"):
+            if not auto and confirm("Reprendre ses appareils ? Ils continueront de marcher sans rien reconfigurer"):
                 import_path = str(found)
+            elif auto:
+                info("Mode --auto : reprise non effectuée (ajoute --import-wg-easy pour la demander).")
     if import_path and not migrated:
+        if not DRY_RUN and not trusted_root_file(Path(import_path)):
+            raise WizardError(f"{import_path} (ou un de ses dossiers) est modifiable par un autre utilisateur que "
+                              "root : reprise refusée par sécurité. Copie-le dans /root puis relance.")
         imported = load_wg_easy(Path(import_path))
         easy_env = wg_easy_env()
         ok(f"{len(imported['clients'])} appareil(s) wg-easy prêts à être repris")
@@ -996,6 +1036,7 @@ def cmd_install(auto: bool = False, endpoint: str | None = None, port: int | Non
     install_self()
     ensure_agent()
     ok("Agent actif : surveillance du VPN, statistiques et quotas chaque minute")
+    audit_log("installation", f"{endpoint}:{port}" + (" (migration)" if migrated else " (reprise wg-easy)" if imported else ""))
 
     box("C'est prêt !", [
         f"Ton VPN tourne sur {endpoint}:{port}/udp",
@@ -1045,7 +1086,7 @@ def choose_client(name: str | None, action: str, only=None) -> str:
 
 
 def cmd_add(names: list[str] | None = None, full_tunnel: bool | None = None,
-            expire: str | None = None) -> None:
+            expire: str | None = None, with_qr: bool = True) -> None:
     require_root()
     meta = load_meta()
     conf = read_conf()
@@ -1102,12 +1143,16 @@ def cmd_add(names: list[str] | None = None, full_tunnel: bool | None = None,
         ok(f"Accès temporaire : coupé automatiquement le "
            f"{datetime.fromtimestamp(expire_ts):%d/%m à %H:%M} ({human_left(expire_ts)})")
 
+    audit_log("ajout", ", ".join(clean) + (f" (expire {expire})" if expire else "")
+              + ("" if full_tunnel else " (réseau VPN seul)"))
     for name, ip, client_conf in created:
         ok(f"Appareil « {name} » créé ({ip})")
-        step(f"Téléphone : appli WireGuard > + > Scanner un QR code  [{name}]")
-        show_qr(client_conf)
-    info(f"Ordinateur : lance « sudo wg-wizard share {created[0][0]} » "
-         "(fichier à télécharger ou copier-coller).")
+        if with_qr:
+            step(f"Téléphone : appli WireGuard > + > Scanner un QR code  [{name}]")
+            show_qr(client_conf)
+    if with_qr:
+        info(f"Ordinateur : lance « sudo wg-wizard share {created[0][0]} » "
+             "(fichier à télécharger ou copier-coller).")
 
 
 def cmd_share(name: str | None = None, how: str | None = None) -> None:
@@ -1129,6 +1174,7 @@ def cmd_share(name: str | None = None, how: str | None = None) -> None:
             "Fichier à télécharger depuis ton PC (scp)",
         ])]
 
+    audit_log("envoi profil", f"{name} ({how})")
     if how == "qr":
         step("Appli WireGuard > + > Scanner un QR code")
         show_qr(text)
@@ -1151,9 +1197,20 @@ def share_file(name: str, text: str, meta: dict) -> None:
     except KeyError:
         raise WizardError(f"Utilisateur inconnu : {user}")
     target = Path(account.pw_dir) / f"{name}.conf"
-    write_file(target, text)
-    if not DRY_RUN:
-        os.chown(target, account.pw_uid, account.pw_gid)
+    if DRY_RUN:
+        print(_c("2", f"  [simulation] écriture de {target} (droits 0o600)"))
+    else:
+        if target.is_symlink() or target.exists():
+            if target.is_symlink() or not target.is_file():
+                raise WizardError(f"{target} existe déjà et n'est pas un fichier normal : supprime-le puis relance.")
+            target.unlink()
+        try:  # O_EXCL + O_NOFOLLOW : jamais d'écriture à travers un lien symbolique, même en cas de course
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except OSError as exc:
+            raise WizardError(f"Écriture impossible dans {target} : {exc}")
+        with os.fdopen(fd, "w") as handle:
+            os.fchown(handle.fileno(), account.pw_uid, account.pw_gid)
+            handle.write(text)
     ssh_port = meta.get("SSH_PORT", "22")
     port_opt = f"-P {ssh_port} " if ssh_port != "22" else ""
     step("Sur ton PC (PowerShell, Terminal...), tape :")
@@ -1228,8 +1285,11 @@ def print_table(peers: list[dict]) -> int:
     return online
 
 
-def cmd_list(live: bool = False) -> None:
+def cmd_list(live: bool = False, as_json: bool = False) -> None:
     require_root()
+    if as_json:
+        print(json.dumps(peer_status_list(), ensure_ascii=False, indent=2))
+        return
     if not live:
         peers = parse_peers(read_conf())
         if not peers:
@@ -1252,6 +1312,7 @@ def _toggle(name: str | None, enabled: bool) -> None:
         conf = clear_expire(conf, name)  # sinon il serait recoupé aussitôt
     write_file(CONF, conf)
     apply_config()
+    audit_log("reprise" if enabled else "pause", name)
     if enabled:
         ok(f"« {name} » peut de nouveau se connecter.")
     else:
@@ -1291,6 +1352,7 @@ def cmd_rename(old: str | None = None, new: str | None = None) -> None:
     elif src.exists():
         src.rename(dst)
     ok(f"« {old} » s'appelle maintenant « {new} » (aucune reconnexion nécessaire).")
+    audit_log("renommage", f"{old} -> {new}")
 
 
 def cmd_endpoint(address: str | None = None) -> None:
@@ -1309,6 +1371,7 @@ def cmd_endpoint(address: str | None = None) -> None:
         write_file(path, text)
         count += 1
     ok(f"Adresse mise à jour dans {count} profil(s) : {address}:{meta['PORT']}")
+    audit_log("adresse publique", address)
     warn("Les appareils gardent l'ancienne adresse : renvoie-leur le profil (menu « Envoyer »).")
 
 
@@ -1362,6 +1425,7 @@ def cmd_expire_check() -> None:
     apply_config()
     for name in expired:
         ok(f"Accès temporaire expiré : « {name} » mis en pause")
+        audit_log("expiration", name, admin="agent")
         send_alert(f"⏱ Accès expiré : {name}", f"L'accès temporaire de « {name} » est terminé : appareil mis en pause.")
 
 
@@ -1508,9 +1572,13 @@ def exposed_ports() -> list[tuple[str, str, str]]:
     return sorted(found, key=lambda x: (int(x[1]), x[0]))
 
 
-def cmd_audit() -> None:
-    require_root()
-    step("Audit de sécurité du serveur")
+def audit_grade(score: int) -> tuple[str, str, str]:
+    return (("A", "Forteresse", "1;32") if score >= 90 else ("B", "Solide", "32") if score >= 75
+            else ("C", "Correct", "33") if score >= 50 else ("D", "À renforcer", "31"))
+
+
+def compute_audit() -> tuple[int, list]:
+    """Contrôles de sécurité : (score /100, [(points, réussi, libellé ok, libellé ko, conseil)])."""
     meta = load_meta() if (is_installed() or DRY_RUN) else {}
     sshd = run(["sshd", "-T"], mutating=False, check=False)
     ssh_port = meta.get("SSH_PORT") or str(detect_ssh_port())
@@ -1552,17 +1620,35 @@ def cmd_audit() -> None:
         (5, ssh_port != "22", f"SSH sur un port non standard ({ssh_port})", "SSH sur le port 22 (très scanné)",
          "Optionnel : changer de port réduit le bruit des robots (pense à l'autoriser dans UFW avant)"),
     ]
-    score = 0
+    # Recommandations rédigées pour un rapport client (vouvoiement, sans commande technique)
+    formal = [
+        "Désactiver la connexion SSH par mot de passe au profit des clés SSH.",
+        "Activer le pare-feu du serveur.",
+        "Activer la protection anti-intrusion Fail2ban sur SSH.",
+        "Interdire la connexion directe du compte root par mot de passe.",
+        "Activer l'installation automatique des mises à jour de sécurité.",
+        "Appliquer les mises à jour de sécurité en attente.",
+        "Redémarrer le serveur pour charger le noyau mis à jour (coupure de quelques secondes).",
+        "Restreindre les droits des fichiers de clés WireGuard.",
+        "Vérifier la nécessité des services exposés sur Internet et fermer ceux qui ne le sont pas.",
+        "Optionnel : déplacer SSH sur un port non standard pour réduire le trafic des robots.",
+    ]
+    checks = [c + (f,) for c, f in zip(checks, formal)]
+    return sum(c[0] for c in checks if c[1]), checks
+
+
+def cmd_audit() -> None:
+    require_root()
+    step("Audit de sécurité du serveur")
+    score, checks = compute_audit()
     advice = []
-    for points, passed, good, bad, tip in checks:
+    for points, passed, good, bad, tip, _formal in checks:
         if passed:
-            score += points
             ok(f"{good} " + _c("2", f"+{points}"))
         else:
             ko(f"{bad} " + _c("2", f"0/{points}"))
             advice.append(tip)
-    grade = ("A", "Forteresse", "1;32") if score >= 90 else ("B", "Solide", "32") if score >= 75 \
-        else ("C", "Correct", "33") if score >= 50 else ("D", "À renforcer", "31")
+    grade = audit_grade(score)
     print()
     print("  " + _c("1", "SCORE ") + bar(score, 30) + " " + _c(grade[2], f"{score}/100 · {grade[0]} · {grade[1]}"))
     if advice:
@@ -1622,42 +1708,64 @@ def cmd_unban(ip: str | None = None) -> None:
         raise WizardError("Adresse IP invalide.")
     run(["fail2ban-client", "set", "sshd", "unbanip", ip])
     ok(f"{ip} débloquée.")
+    audit_log("déblocage IP", ip)
 
 
-# Fichiers publiés par les hébergeurs précisément pour tester son débit
+# Fichiers publiés par les hébergeurs précisément pour tester son débit (secours)
 SPEED_SERVERS = [
     ("OVH (France)", "https://proof.ovh.net/files/100Mb.dat"),
+    ("OVH (France)", "http://proof.ovh.net/files/100Mb.dat"),
     ("Hetzner (Allemagne)", "https://fsn1-speed.hetzner.com/100MB.bin"),
+    ("Leaseweb (Pays-Bas)", "https://mirror.nl.leaseweb.net/speedtest/100mb.bin"),
 ]
-
-
-def _speed_request(url: str, method: str = "GET") -> urllib.request.Request:
-    return urllib.request.Request(url, method=method, headers={"User-Agent": f"wg-wizard/{VERSION}"})
 
 
 def _short(exc: Exception) -> str:
     if isinstance(exc, urllib.error.HTTPError):
         return f"refusé ({exc.code})"
-    return str(getattr(exc, "reason", exc))[:80]
+    return str(getattr(exc, "reason", exc))[:90]
 
 
-def cmd_speedtest() -> None:
-    """Mesure le débit de téléchargement du serveur (le maximum que le VPN peut offrir)."""
-    step("Test de débit du serveur")
-    if DRY_RUN:
-        print(_c("2", "  [simulation] latence et téléchargement de 25 Mo depuis un serveur de test public"))
-        return
+def _speedtest_cli() -> dict | None:
+    """Mesure complète via speedtest-cli (paquet Debian/Ubuntu, serveurs publics Speedtest.net)."""
+    if not shutil.which("speedtest-cli"):
+        info("Installation de l'outil de mesure speedtest-cli (une seule fois)...")
+        try:
+            run(["apt-get", "install", "-y", "speedtest-cli"],
+                env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+        except WizardError as exc:
+            warn(f"speedtest-cli indisponible : {str(exc).splitlines()[0]}")
+            return None
+    info("Mesure en cours via Speedtest.net (environ 30 secondes)...")
+    try:
+        res = subprocess.run(["speedtest-cli", "--secure", "--json"], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        warn(f"speedtest-cli : {exc}")
+        return None
+    if res.returncode != 0:
+        warn("speedtest-cli : " + ((res.stderr or res.stdout).strip().splitlines() or ["erreur inconnue"])[-1][:120])
+        return None
+    try:
+        data = json.loads(res.stdout)
+        server = data.get("server", {})
+        return {"down": data["download"] / 8, "up": data["upload"] / 8, "ping": data["ping"],
+                "via": f"Speedtest.net · {server.get('sponsor', '?')} ({server.get('name', '?')})"}
+    except (ValueError, KeyError, TypeError):
+        warn("speedtest-cli : réponse illisible")
+        return None
+
+
+def _speedtest_builtin() -> dict | None:
+    """Repli : téléchargement d'un fichier de test public (pas de mesure d'envoi)."""
     limit = 25_000_000
     for name, url in SPEED_SERVERS:
         try:
-            pings = []
-            for _ in range(3):
-                start = time.time()
-                with urllib.request.urlopen(_speed_request(url, "HEAD"), timeout=5):
-                    pass
-                pings.append((time.time() - start) * 1000)
-            got, start = 0, time.time()
-            with urllib.request.urlopen(_speed_request(url), timeout=30) as resp:
+            req = urllib.request.Request(url, headers={"User-Agent": f"wg-wizard/{VERSION}"})
+            start = time.time()
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                first = resp.read(1)
+                ping = (time.time() - start) * 1000
+                got, start = len(first), time.time()
                 while got < limit:
                     chunk = resp.read(min(262144, limit - got))
                     if not chunk:
@@ -1668,16 +1776,32 @@ def cmd_speedtest() -> None:
                     sys.stdout.flush()
             print()
             if got < 1_000_000:
-                raise WizardError("réponse trop courte")
-            ok(f"Serveur de test : {name}")
-            ok(f"Latence         : {min(pings):.0f} ms")
-            ok(f"Téléchargement  : {human_rate(got / max(time.time() - start, 0.001))}")
-            info(_c("2", "Ton VPN ne pourra pas aller plus vite que ça (moins ~5 % de chiffrement)."))
-            return
+                raise WizardError(f"réponse trop courte ({got} octets)")
+            return {"down": got / max(time.time() - start, 0.001), "up": None, "ping": ping, "via": name}
         except Exception as exc:
-            print()
-            warn(f"{name} : {_short(exc)}, essai du serveur suivant...")
-    raise WizardError("Aucun serveur de test joignable : vérifie l'accès Internet du serveur.")
+            warn(f"{name} ({url.split('://')[0]}) : {_short(exc)}")
+    return None
+
+
+def cmd_speedtest() -> None:
+    """Mesure le débit Internet du serveur (le maximum que le VPN peut offrir)."""
+    require_root()
+    step("Test de débit du serveur")
+    if DRY_RUN:
+        print(_c("2", "  [simulation] speedtest-cli --secure --json, sinon fichier de test public"))
+        return
+    result = _speedtest_cli() or _speedtest_builtin()
+    if not result:
+        raise WizardError("Aucune mesure possible. Envoie les lignes [!] ci-dessus au support, et vérifie : "
+                          "curl -I https://proof.ovh.net")
+    ok(f"Mesuré via      : {result['via']}")
+    ok(f"Latence         : {result['ping']:.0f} ms")
+    ok(f"Téléchargement  : {human_rate(result['down'])}")
+    if result["up"] is not None:
+        ok(f"Envoi           : {human_rate(result['up'])}")
+    else:
+        info(_c("2", "Envoi non mesuré (seul speedtest-cli sait le faire)."))
+    info(_c("2", "Ton VPN ne pourra pas aller plus vite que ça (moins ~5 % de chiffrement)."))
 
 
 def cmd_logs() -> None:
@@ -1763,6 +1887,7 @@ def cmd_remove(name: str | None = None) -> None:
     remove_path(CLIENTS_DIR / f"{name}.conf")
     apply_config()
     ok(f"« {name} » supprimé : sa clé n'ouvre plus le tunnel. (Récupérable avec « restore ».)")
+    audit_log("suppression", name)
 
 
 # --------------------------------------------------------------------------
@@ -1802,6 +1927,14 @@ def cmd_doctor(fix: bool | None = None) -> None:
               "Pare-feu : le relais du trafic VPN est bloqué",
               lambda: run(["ufw", "route", "allow", "in", "on", IFACE, "out", "on", wan]))
 
+    def fix_header():
+        backup_all("securite", quiet=True)
+        run(["systemctl", "stop", SERVICE], check=False)
+        write_file(CONF, rebuild_server_header(read_conf(), meta))
+        run(["systemctl", "start", SERVICE])
+
+    check("-d 169.254.0.0/16 -j DROP" in read_conf(), "Métadonnées de l'hébergeur inaccessibles depuis le VPN",
+          "Les appareils peuvent joindre le service de métadonnées de l'hébergeur", fix_header)
     check((SYSTEMD_DIR / f"{AGENT_UNIT}.timer").exists(), "Agent de surveillance installé",
           "Agent de surveillance absent (pas de relance auto, ni stats, ni quotas)", ensure_agent)
     if wg_easy_running():
@@ -1922,6 +2055,7 @@ def cmd_restore() -> None:
             write_file(WG_DIR / rel, content)
     apply_config()
     ok("Configuration restaurée et appliquée.")
+    audit_log("restauration", chosen.name)
 
 
 def cmd_update() -> None:
@@ -1942,7 +2076,12 @@ def cmd_update() -> None:
     if match.group(1) == VERSION:
         ok(f"Tu as déjà la dernière version ({VERSION}).")
         return
+    info(f"Nouvelle version disponible : {match.group(1)} (installée : {VERSION}), source : {RAW_URL}")
+    if not confirm("Installer cette mise à jour ?", default=False):
+        info("Mise à jour annulée.")
+        return
     write_file(INSTALL_PATH, code, mode=0o755)
+    audit_log("mise à jour", f"{VERSION} -> {match.group(1)}")
     ok(f"wg-wizard mis à jour : {VERSION} -> {match.group(1)}")
 
 
@@ -1980,6 +2119,7 @@ def cmd_uninstall() -> None:
         if path.exists() or DRY_RUN:
             remove_path(path)
     ok("VPN désinstallé (SSH, Fail2ban et les mises à jour auto restent en place).")
+    audit_log("désinstallation", str(archive))
     if INSTALL_PATH.exists() and confirm("Supprimer aussi la commande wg-wizard ?", default=False):
         remove_path(INSTALL_PATH)
 
@@ -2086,6 +2226,8 @@ def cmd_notify(action: str | None = None, value: str | None = None) -> None:
         ok("Alertes désactivées.")
     else:
         raise WizardError(f"Action inconnue : {action}")
+    if action != "test":
+        audit_log("alertes", action)
 
 
 # --------------------------------------------------------------------------
@@ -2117,15 +2259,39 @@ def cmd_agent() -> None:
     state = load_state()
     now = int(time.time())
 
+    day = datetime.now().strftime("%Y-%m-%d")
+    incidents = state.setdefault("incidents", [])
+
     # 1. Chien de garde : le VPN doit tourner
-    if run(["systemctl", "is-active", SERVICE], mutating=False, check=False) != "active":
+    was_up = run(["systemctl", "is-active", SERVICE], mutating=False, check=False) == "active"
+    up_now = was_up
+    if not was_up:
         run(["systemctl", "restart", SERVICE], check=False)
         time.sleep(1)
-        if run(["systemctl", "is-active", SERVICE], mutating=False, check=False) == "active":
+        up_now = run(["systemctl", "is-active", SERVICE], mutating=False, check=False) == "active"
+        stamp = datetime.now().isoformat(timespec="seconds")
+        if up_now:
+            incidents.append({"ts": stamp, "type": "restart", "detail": "Service arrêté, relancé automatiquement"})
+            audit_log("relance auto", SERVICE, admin="agent")
             send_alert("🛠 VPN relancé", "Le service était arrêté : wg-wizard l'a redémarré automatiquement.")
-        elif state.get("down_alert", 0) < now - 3600:
-            send_alert("🚨 VPN en panne", "Impossible de relancer le VPN. Lance « sudo wg-wizard doctor --fix ».")
-            state["down_alert"] = now
+        else:
+            if state.get("down_alert", 0) < now - 3600:
+                incidents.append({"ts": stamp, "type": "down", "detail": "Service en panne, relance impossible"})
+                send_alert("🚨 VPN en panne", "Impossible de relancer le VPN. Lance « sudo wg-wizard doctor --fix ».")
+                state["down_alert"] = now
+    del incidents[:-200]
+
+    # Disponibilité : minutes en service / minutes mesurées, par jour
+    uptime = state.setdefault("uptime", {})
+    cur = uptime.get(day, [0, 0])
+    uptime[day] = [cur[0] + (1 if was_up else 0), cur[1] + 1]
+    for old in sorted(uptime)[:-400]:
+        del uptime[old]
+
+    # Sauvegarde quotidienne automatique
+    if state.get("last_backup") != day:
+        backup_all("quotidienne", quiet=True)
+        state["last_backup"] = day
 
     # 2. Accès temporaires
     cmd_expire_check()
@@ -2157,6 +2323,7 @@ def cmd_agent() -> None:
             conf = set_enabled(conf, p["name"], False)
             paused[p["name"]] = month
             changed = True
+            audit_log("quota atteint", p["name"], admin="agent")
             send_alert(f"📊 Quota atteint : {p['name']}",
                        f"{p['quota']} Go consommés ce mois-ci : appareil en pause jusqu'au 1er du mois.")
     for name, m in list(paused.items()):
@@ -2236,6 +2403,7 @@ def cmd_quota(name: str | None = None, value: str | None = None) -> None:
         raise WizardError("Quota invalide : donne un nombre de Go (ex. 50) ou 0 pour illimité.")
     write_file(CONF, set_tag(read_conf(), name, "QUOTA", gb))
     ensure_agent()
+    audit_log("quota", f"{name} = {str(gb) + ' Go' if gb else 'illimité'}")
     ok(f"« {name} » : " + (f"limité à {gb} Go par mois (mis en pause au-delà, réactivé le 1er)."
                            if gb else "aucune limite."))
 
@@ -2280,6 +2448,7 @@ def cmd_isolate(mode: str | None = None) -> None:
     write_file(CONF, rebuild_server_header(read_conf(), meta))
     run(["systemctl", "start", SERVICE])
     ok("Isolation " + ("activée." if target else "désactivée.") + " (coupure d'environ une seconde)")
+    audit_log("isolation", "on" if target else "off")
 
 
 def cmd_mtu() -> None:
@@ -2341,6 +2510,7 @@ def cmd_export() -> None:
                 if path.exists():
                     tar.add(path, arcname=path.relative_to(WG_DIR).as_posix())
     ok(f"Archive de migration : {archive}")
+    audit_log("export migration", str(archive))
     warn("Elle contient toutes les clés privées : ne la transfère que par scp et supprime-la ensuite.")
     step("Pour déménager sur un nouveau serveur")
     info(f"1. Copie l'archive : scp root@{meta.get('ENDPOINT')}:{archive} root@NOUVEAU_SERVEUR:/root/")
@@ -2370,12 +2540,29 @@ def load_migration(path: Path) -> dict:
         if "=" in line:
             k, v = line.split("=", 1)
             meta[k.strip()] = v.strip()
-    idx = conf.find("# BEGIN client")
+    peers_text = ""
+    for p in parse_peers(conf):
+        block = re.search(rf"# BEGIN client {re.escape(p['name'])}\n(.*?)# END client", conf, re.S).group(1)
+        clean = "\n".join(line[len(OFF):] if line.startswith(OFF) else line for line in block.splitlines())
+        psk = re.search(r"^PresharedKey = (\S+)$", clean, re.M)
+        if not KEY_RE.match(p["pubkey"]) or not p["ip"] or ipaddress.ip_address(p["ip"]) not in SUBNET \
+                or (psk and not KEY_RE.match(psk.group(1))):
+            raise WizardError(f"Archive invalide : appareil « {p['name']} » incohérent.")
+        peers_text += peer_block(p["name"], p["pubkey"], psk.group(1) if psk else None, p["ip"], p["enabled"],
+                                 p["expire"])
+        if p["quota"]:
+            peers_text = set_tag(peers_text, p["name"], "QUOTA", p["quota"])
+    if meta.get("NOTIFY_URL") and not re.match(r"^https://[A-Za-z0-9.-]+(:\d+)?/[\w/-]+$", meta["NOTIFY_URL"]):
+        meta.pop("NOTIFY_URL")
+    for flag in ("NOTIFY_CONNECT", "ISOLATE"):
+        if meta.get(flag) not in (None, "0", "1"):
+            meta.pop(flag)
     return {
         "private": priv.group(1),
-        "peers": conf[idx:] if idx >= 0 else "",
+        "peers": peers_text,
         "meta": meta,
-        "clients": {Path(n).name: t for n, t in files.items() if n.startswith(f"{CLIENTS_DIR.name}/")},
+        "clients": {Path(n).name: t for n, t in files.items()
+                    if n.startswith(f"{CLIENTS_DIR.name}/") and Path(n).stem in {p["name"] for p in parse_peers(conf)}},
         "state": files.get(STATE_FILE.name),
     }
 
@@ -2412,6 +2599,7 @@ function spark(vals,color,w,h){const c=el('canvas');c.width=w;c.height=h;const x
 function card(k,v,pct,cls){const c=el('div','card');c.append(el('div','k',k),el('div','v '+(cls||''),v));if(pct!==undefined){const b=el('div','bar'),i=el('i');
  i.style.width=Math.min(100,pct)+'%';i.style.background=pct<60?'var(--ok)':pct<85?'var(--warn)':'var(--bad)';b.append(i);c.append(b)}return c}
 async function tick(){try{const r=await fetch('api',{cache:'no-store'});const d=await r.json();
+ if(d.brand){document.title=d.brand+' · VPN';document.querySelector('h1').textContent=d.brand.toUpperCase()}
  document.getElementById('sub').textContent=d.host+' · '+d.endpoint+' · v'+d.version+' · '+new Date().toLocaleTimeString('fr-FR');
  const cards=document.getElementById('cards');cards.replaceChildren(
   card('VPN',d.active?'● actif':'● arrêté',undefined,d.active?'on':'exp'),card('En ligne',d.online+' / '+d.peers.length),
@@ -2465,7 +2653,7 @@ def web_snapshot(previous: dict) -> dict:
     f2b = run(["fail2ban-client", "status", "sshd"], mutating=False, check=False)
     banned = re.search(r"Currently banned:\s+(\d+)", f2b)
     return {
-        "version": VERSION, "host": os.uname().nodename,
+        "version": VERSION, "host": os.uname().nodename, "brand": meta.get("BRAND", ""),
         "endpoint": f"{meta.get('ENDPOINT')}:{meta.get('PORT')}",
         "active": run(["systemctl", "is-active", SERVICE], mutating=False, check=False) == "active",
         "peers": out, "online": online, "total_down": total_down, "total_up": total_up,
@@ -2500,6 +2688,15 @@ def make_web_handler(token: str):
             self.wfile.write(body)
 
         def do_GET(self):
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+            if host not in ("localhost", "127.0.0.1", "::1"):
+                self._send(403, b"interdit", "text/plain; charset=utf-8")
+                return
+            parts = self.path.split("?")[0].split("/")
+            given = parts[1] if len(parts) > 1 else ""
+            if not secrets.compare_digest(given.encode(), token.encode()):
+                self._send(404, b"introuvable", "text/plain; charset=utf-8")
+                return
             path = self.path.split("?")[0]
             if path == f"/{token}":
                 self.send_response(301)
@@ -2507,6 +2704,11 @@ def make_web_handler(token: str):
                 self.end_headers()
             elif path == f"/{token}/":
                 self._send(200, WEB_PAGE.encode(), "text/html; charset=utf-8")
+            elif path == f"/{token}/metrics":
+                try:
+                    self._send(200, metrics_text().encode(), "text/plain; version=0.0.4; charset=utf-8")
+                except Exception:
+                    self._send(500, b"", "text/plain")
             elif path == f"/{token}/api":
                 try:
                     body = json.dumps(web_snapshot(previous)).encode()
@@ -2552,6 +2754,343 @@ def cmd_web(port: int = 8088) -> None:
 
 
 # --------------------------------------------------------------------------
+# Pro : journal d'audit, marque blanche, rapport, import CSV, export, métriques
+# --------------------------------------------------------------------------
+
+
+def audit_log(action: str, detail: str = "", admin: str | None = None) -> None:
+    """Trace chaque action d'administration (qui, quoi, quand) dans un journal en ajout seul."""
+    if DRY_RUN:
+        return
+    if admin is None:
+        admin = os.environ.get("SUDO_USER") or "root"
+    clean = lambda v: re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", str(v))[:300]  # noqa: E731
+    entry = {"ts": datetime.now().isoformat(timespec="seconds"), "admin": clean(admin),
+             "action": clean(action), "detail": clean(detail)}
+    try:
+        AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(AUDIT_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as handle:
+            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def read_audit_log() -> list[dict]:
+    entries = []
+    try:
+        for line in AUDIT_LOG.read_text().splitlines():
+            try:
+                entries.append(json.loads(line))
+            except ValueError:
+                continue
+    except OSError:
+        pass
+    return entries
+
+
+def cmd_history(count: int = 30, as_json: bool = False) -> None:
+    require_root()
+    entries = read_audit_log()[-count:]
+    if as_json:
+        print(json.dumps(entries, ensure_ascii=False, indent=2))
+        return
+    step(f"Historique des actions ({len(entries)} dernière(s))")
+    if not entries:
+        info("Aucune action enregistrée pour l'instant.")
+        return
+    info(_c("1;94", f"{'DATE':<21}{'ADMIN':<12}{'ACTION':<20}DÉTAIL"))
+    for e in entries:
+        when = e.get("ts", "").replace("T", " ")
+        color = "1;35" if e.get("admin") == "agent" else "1;37"
+        info(f"{when:<21}" + _c(color, f"{e.get('admin', '?')[:11]:<12}") + f"{e.get('action', '')[:19]:<20}"
+             + _c("2", str(e.get("detail", ""))[:60]))
+    info(_c("2", f"\n  Journal complet : {AUDIT_LOG}"))
+
+
+def get_brand() -> str:
+    try:
+        return load_meta().get("BRAND", "") if META_FILE.exists() else ""
+    except (OSError, WizardError):
+        return ""
+
+
+def cmd_brand(name: str | None = None) -> None:
+    """Marque blanche : ton nom (ou celui de ta société) sur le menu, le tableau de bord et les rapports."""
+    require_root()
+    meta = load_meta()
+    raw = name if name is not None else ask("Nom affiché (société, prestataire) — vide pour retirer", meta.get("BRAND"))
+    raw = raw.strip()
+    if raw.lower() in ("", "off", "aucun"):
+        meta.pop("BRAND", None)
+        save_meta(meta)
+        ok("Marque retirée.")
+        audit_log("marque", "retirée")
+        return
+    if not re.fullmatch(r"[\w .&'@()+-]{1,40}", raw):
+        raise WizardError("Nom invalide : 40 caractères maximum (lettres, chiffres, espaces, . & ' @ ( ) + -).")
+    meta["BRAND"] = raw
+    save_meta(meta)
+    ok(f"Marque « {raw} » appliquée au menu, au tableau de bord web et aux rapports.")
+    audit_log("marque", raw)
+
+
+def peer_status_list() -> list[dict]:
+    """État complet des appareils, pour les sorties machine (JSON, métriques)."""
+    peers = parse_peers(read_conf())
+    handshakes, transfer = collect_stats()
+    state = load_state()
+    month = datetime.now().strftime("%Y-%m")
+    now = int(time.time())
+    out = []
+    for p in peers:
+        ts = handshakes.get(p["pubkey"], 0)
+        rx, tx = transfer.get(p["pubkey"], (0, 0))
+        if not p["enabled"]:
+            st = "expired" if p["expire"] and p["expire"] <= now else "paused"
+        else:
+            st = "online" if ts and now - ts < ONLINE_DELAY else "offline"
+        out.append({"name": p["name"], "ip": p["ip"], "public_key": p["pubkey"], "state": st,
+                    "enabled": p["enabled"], "last_handshake": ts or None, "rx_bytes": rx, "tx_bytes": tx,
+                    "month_bytes": month_usage(state, p["pubkey"], month), "quota_gb": p["quota"],
+                    "expire": p["expire"]})
+    return out
+
+
+def metrics_text() -> str:
+    """Métriques au format Prometheus / OpenMetrics."""
+    def esc(v: str) -> str:
+        return v.replace("\\", "\\\\").replace('"', '\\"')
+    peers = peer_status_list()
+    active = run(["systemctl", "is-active", SERVICE], mutating=False, check=False) == "active"
+    f2b = run(["fail2ban-client", "status", "sshd"], mutating=False, check=False)
+    banned = re.search(r"Currently banned:\s+(\d+)", f2b)
+    lines = [
+        "# HELP wgwizard_up Service WireGuard actif (1) ou non (0).", "# TYPE wgwizard_up gauge",
+        f"wgwizard_up {int(active)}",
+        "# HELP wgwizard_peers Nombre d'appareils par état.", "# TYPE wgwizard_peers gauge",
+    ]
+    for st in ("online", "offline", "paused", "expired"):
+        lines.append(f'wgwizard_peers{{state="{st}"}} {sum(1 for p in peers if p["state"] == st)}')
+    lines += ["# HELP wgwizard_fail2ban_banned IP bannies par Fail2ban (SSH).", "# TYPE wgwizard_fail2ban_banned gauge",
+              f"wgwizard_fail2ban_banned {int(banned.group(1)) if banned else 0}"]
+    for metric, key, kind, helptext in (
+            ("wgwizard_peer_receive_bytes_total", "rx_bytes", "counter", "Octets reçus de l'appareil."),
+            ("wgwizard_peer_transmit_bytes_total", "tx_bytes", "counter", "Octets envoyés à l'appareil."),
+            ("wgwizard_peer_month_bytes", "month_bytes", "gauge", "Consommation du mois en cours."),
+            ("wgwizard_peer_last_handshake_seconds", "last_handshake", "gauge", "Dernière poignée de main (epoch)."),
+            ("wgwizard_peer_enabled", "enabled", "gauge", "Appareil autorisé (1) ou en pause (0).")):
+        lines += [f"# HELP {metric} {helptext}", f"# TYPE {metric} {kind}"]
+        for p in peers:
+            lines.append(f'{metric}{{name="{esc(p["name"])}",ip="{p["ip"]}"}} {int(p[key] or 0)}')
+    return "\n".join(lines) + "\n"
+
+
+def cmd_metrics() -> None:
+    require_root()
+    print(metrics_text(), end="")
+
+
+def cmd_import_csv(path: str | None = None) -> None:
+    """Crée des appareils en masse depuis un CSV : nom[,quota_go][,durée]."""
+    require_root()
+    path = path or ask("Chemin du fichier CSV (colonnes : nom, quota en Go, durée)")
+    try:
+        text = Path(path).read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise WizardError(f"Lecture impossible : {exc}")
+    delimiter = ";" if text.count(";") > text.count(",") else ","
+    taken = {p["name"] for p in parse_peers(read_conf())}
+    rows = []
+    for n, row in enumerate(csv.reader(text.splitlines(), delimiter=delimiter), 1):
+        row = [c.strip() for c in row]
+        if not row or not row[0] or row[0].startswith("#") or (n == 1 and row[0].lower() in ("nom", "name")):
+            continue
+        name = slugify(row[0])
+        if not name or not NAME_RE.match(name):
+            raise WizardError(f"Ligne {n} : nom invalide « {row[0]} ».")
+        if name in taken:
+            raise WizardError(f"Ligne {n} : « {name} » existe déjà.")
+        quota = row[1] if len(row) > 1 and row[1] else None
+        if quota is not None and not (quota.isdigit() and 0 <= int(quota) <= 100000):
+            raise WizardError(f"Ligne {n} : quota invalide « {quota} » (nombre de Go).")
+        expire = row[2] if len(row) > 2 and row[2] else None
+        if expire:
+            parse_duration(expire)
+        taken.add(name)
+        rows.append((name, int(quota) if quota and int(quota) else None, expire))
+    if not rows:
+        raise WizardError("Aucun appareil trouvé dans le fichier.")
+    info(f"{len(rows)} appareil(s) à créer : " + ", ".join(r[0] for r in rows[:8]) + ("..." if len(rows) > 8 else ""))
+    if interactive() and not confirm("Continuer ?"):
+        info("Annulé.")
+        return
+    for name, quota, expire in rows:
+        cmd_add([name], True, expire, with_qr=False)
+        if quota:
+            write_file(CONF, set_tag(read_conf(), name, "QUOTA", quota))
+    if any(q for _, q, _ in rows):
+        ensure_agent()
+    ok(f"{len(rows)} appareil(s) créé(s).")
+    audit_log("import CSV", f"{len(rows)} appareils depuis {Path(path).name}")
+    info("Pour distribuer les profils : sudo wg-wizard export-profiles")
+
+
+def cmd_export_profiles() -> None:
+    """Archive de tous les profils (.conf + QR code PNG) pour les distribuer."""
+    require_root()
+    files = sorted(CLIENTS_DIR.glob("*.conf")) if CLIENTS_DIR.exists() else []
+    if not files and not DRY_RUN:
+        raise WizardError("Aucun profil à exporter.")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    archive = Path(f"/root/wg-wizard-profils-{stamp}.tar.gz")
+    if DRY_RUN:
+        print(_c("2", f"  [simulation] archive des profils vers {archive}"))
+        return
+    has_qr = bool(shutil.which("qrencode"))
+    fd = os.open(archive, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w:gz") as tar:
+        for f in files:
+            tar.add(f, arcname=f"profils/{f.name}")
+            if has_qr:
+                png = subprocess.run(["qrencode", "-t", "PNG", "-s", "8", "-o", "-"], input=f.read_bytes(),
+                                     capture_output=True).stdout
+                if png:
+                    item = tarfile.TarInfo(f"qr/{f.stem}.png")
+                    item.size, item.mode = len(png), 0o600
+                    tar.addfile(item, io.BytesIO(png))
+    ok(f"{len(files)} profil(s) exporté(s) : {archive}" + ("" if has_qr else " (sans QR : qrencode absent)"))
+    warn("L'archive contient des clés privées : transfère-la par scp, puis supprime-la (rm).")
+    audit_log("export profils", f"{len(files)} profils")
+
+
+# --------------------------------------------------------------------------
+# Rapport mensuel (HTML autonome, imprimable en PDF)
+# --------------------------------------------------------------------------
+
+
+def _month_days(month: str) -> list[str]:
+    year, mon = map(int, month.split("-"))
+    day = datetime(year, mon, 1)
+    today = datetime.now()
+    days = []
+    while day.month == mon and day.date() <= today.date():
+        days.append(day.strftime("%Y-%m-%d"))
+        day = datetime.fromordinal(day.toordinal() + 1)
+    return days
+
+
+def build_report(month: str) -> str:
+    esc = html_lib.escape
+    meta = load_meta()
+    state = load_state()
+    brand = meta.get("BRAND") or "wg-wizard"
+    days = _month_days(month)
+    up = sum(state.get("uptime", {}).get(d, [0, 0])[0] for d in days)
+    total = sum(state.get("uptime", {}).get(d, [0, 0])[1] for d in days)
+    uptime = f"{up / total * 100:.2f} %" if total else "n/d"
+    peers = peer_status_list()
+    daily = state.get("daily", {})
+    per_day = [sum(sum(v) for v in daily.get(d, {}).values()) for d in days]
+    month_total = sum(per_day)
+    score, checks = compute_audit()
+    grade = audit_grade(score)
+    incidents = [i for i in state.get("incidents", []) if str(i.get("ts", "")).startswith(month)]
+    actions = sorted((e for e in read_audit_log() if str(e.get("ts", "")).startswith(month)),
+                     key=lambda e: str(e.get("ts", "")))
+    labels = {"online": "en ligne", "offline": "hors ligne", "paused": "en pause", "expired": "expiré"}
+    noms_mois = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre",
+                 "octobre", "novembre", "décembre"]
+    year, mon = month.split("-")
+    title = f"Rapport VPN · {noms_mois[int(mon) - 1]} {year}"
+
+    peak = max(per_day) if per_day and max(per_day) else 1
+    width = 920
+    slot = width / max(len(days), 1)
+    bars = "".join(
+        f'<rect x="{i * slot + slot * 0.15:.1f}" y="{150 - v / peak * 140:.1f}" width="{slot * 0.7:.1f}" '
+        f'height="{max(v / peak * 140, 1):.1f}" rx="2"><title>{esc(d)} : {esc(human_bytes(v))}</title></rect>'
+        f'<text x="{i * slot + slot / 2:.1f}" y="166" text-anchor="middle">{int(d[-2:])}</text>'
+        for i, (d, v) in enumerate(zip(days, per_day)))
+    rows = "".join(
+        f"<tr><td>{esc(p['name'])}</td><td><span class='st {p['state']}'>{labels[p['state']]}</span></td>"
+        f"<td>{esc(p['ip'])}</td><td>{esc(human_bytes(p['month_bytes']))}</td>"
+        f"<td>{esc(str(p['quota_gb']) + ' Go') if p['quota_gb'] else 'illimité'}</td>"
+        f"<td>{esc(datetime.fromtimestamp(p['last_handshake']).strftime('%d/%m %H:%M')) if p['last_handshake'] else 'jamais'}</td></tr>"
+        for p in peers) or "<tr><td colspan=6>Aucun appareil</td></tr>"
+    check_rows = "".join(
+        f"<tr><td class='{'ok' if c[1] else 'ko'}'>{'✔' if c[1] else '✘'}</td><td>{esc(c[2] if c[1] else c[3])}</td>"
+        f"<td class='pts'>{c[0] if c[1] else 0}/{c[0]}</td></tr>" for c in checks)
+    advice = "".join(f"<li>{esc(c[5])}</li>" for c in checks if not c[1])
+    inc_rows = "".join(f"<tr><td>{esc(str(i.get('ts', '')).replace('T', ' '))}</td><td>{esc(str(i.get('detail', '')))}</td></tr>"
+                       for i in incidents[-20:]) or "<tr><td colspan=2>Aucun incident ce mois-ci 🎉</td></tr>"
+    act_rows = "".join(f"<tr><td>{esc(str(e.get('ts', '')).replace('T', ' '))}</td><td>{esc(str(e.get('admin', '')))}</td>"
+                       f"<td>{esc(str(e.get('action', '')))}</td><td>{esc(str(e.get('detail', '')))}</td></tr>"
+                       for e in actions[-30:]) or "<tr><td colspan=4>Aucune action ce mois-ci</td></tr>"
+    online = sum(1 for p in peers if p["state"] == "online")
+    return f"""<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>{esc(title)} · {esc(brand)}</title>
+<style>
+body{{font:14px/1.5 -apple-system,'Segoe UI',Roboto,sans-serif;color:#1b2333;margin:0;background:#f4f6fb}}
+.page{{max-width:980px;margin:0 auto;background:#fff;padding:40px 48px}}
+header{{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:3px solid #367bf0;padding-bottom:14px}}
+h1{{margin:0;font-size:26px}}.brand{{font-weight:700;color:#367bf0;letter-spacing:1px}}.muted{{color:#6b7790}}
+h2{{font-size:17px;margin:30px 0 10px;color:#22304a}}
+.cards{{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-top:22px}}
+.card{{border:1px solid #e3e8f2;border-radius:10px;padding:12px 14px}}.k{{font-size:11px;text-transform:uppercase;color:#6b7790;letter-spacing:.6px}}
+.v{{font-size:21px;font-weight:700;margin-top:4px}}
+table{{width:100%;border-collapse:collapse}}th{{text-align:left;font-size:12px;color:#6b7790;border-bottom:2px solid #e3e8f2;padding:7px 8px}}
+td{{padding:7px 8px;border-bottom:1px solid #eef1f7}}.st{{padding:2px 8px;border-radius:10px;font-size:12px}}
+.online{{background:#dcfce7;color:#166534}}.offline{{background:#eef1f7;color:#4b5563}}.paused{{background:#fef9c3;color:#854d0e}}.expired{{background:#fee2e2;color:#991b1b}}
+.ok{{color:#16a34a;font-weight:700}}.ko{{color:#dc2626;font-weight:700}}.pts{{text-align:right;color:#6b7790}}
+svg rect{{fill:#367bf0}}svg text{{font-size:9px;fill:#6b7790}}
+.grade{{display:inline-block;font-size:30px;font-weight:800;color:#fff;background:#367bf0;border-radius:10px;padding:2px 14px;margin-right:12px}}
+footer{{margin-top:36px;color:#9aa3b5;font-size:12px;border-top:1px solid #eef1f7;padding-top:10px}}
+@media print{{body{{background:#fff}}.page{{padding:0}}h2{{break-after:avoid}}table{{break-inside:auto}}tr{{break-inside:avoid}}}}
+</style></head><body><div class="page">
+<header><div><div class="brand">{esc(brand.upper())}</div><h1>{esc(title)}</h1>
+<div class="muted">Serveur {esc(os.uname().nodename)} · {esc(str(meta.get('ENDPOINT')))}:{esc(str(meta.get('PORT')))}/udp</div></div>
+<div class="muted">Généré le {datetime.now():%d/%m/%Y à %H:%M}</div></header>
+<div class="cards">
+<div class="card"><div class="k">Disponibilité</div><div class="v">{esc(uptime)}</div></div>
+<div class="card"><div class="k">Appareils</div><div class="v">{len(peers)}</div><div class="muted">{online} en ligne</div></div>
+<div class="card"><div class="k">Données du mois</div><div class="v">{esc(human_bytes(month_total))}</div></div>
+<div class="card"><div class="k">Sécurité</div><div class="v">{score}/100</div><div class="muted">note {grade[0]} · {esc(grade[1])}</div></div>
+<div class="card"><div class="k">Incidents</div><div class="v">{len(incidents)}</div></div>
+</div>
+<h2>Trafic quotidien</h2>
+<svg viewBox="0 0 {width} 170" style="width:100%;height:auto">{bars}</svg>
+<h2>Appareils</h2>
+<table><thead><tr><th>Appareil</th><th>État</th><th>IP VPN</th><th>Ce mois</th><th>Quota</th><th>Dernière connexion</th></tr></thead><tbody>{rows}</tbody></table>
+<h2>Audit de sécurité</h2>
+<p><span class="grade">{grade[0]}</span><b>{score}/100</b> · {esc(grade[1])}</p>
+<table><tbody>{check_rows}</tbody></table>
+{'<h2>Recommandations</h2><ol>' + advice + '</ol>' if advice else ''}
+<h2>Incidents</h2>
+<table><thead><tr><th>Date</th><th>Détail</th></tr></thead><tbody>{inc_rows}</tbody></table>
+<h2>Journal des actions d'administration</h2>
+<table><thead><tr><th>Date</th><th>Admin</th><th>Action</th><th>Détail</th></tr></thead><tbody>{act_rows}</tbody></table>
+<footer>Rapport généré automatiquement par wg-wizard {VERSION}{' pour ' + esc(brand) if meta.get('BRAND') else ''}.
+Disponibilité mesurée chaque minute par l'agent de surveillance. Pour un PDF : Fichier &gt; Imprimer &gt; Enregistrer en PDF.</footer>
+</div></body></html>"""
+
+
+def cmd_report(month: str | None = None) -> None:
+    require_root()
+    month = month or datetime.now().strftime("%Y-%m")
+    if not re.fullmatch(r"20\d\d-(0[1-9]|1[0-2])", month):
+        raise WizardError("Mois invalide : format AAAA-MM (ex. 2026-12).")
+    step(f"Rapport du mois {month}")
+    content = build_report(month)
+    target = Path(f"/root/wg-wizard-rapport-{month}.html")
+    write_file(target, content)
+    ok(f"Rapport prêt : {target}")
+    meta = load_meta()
+    info(f"Récupère-le depuis ton PC : scp root@{meta.get('ENDPOINT')}:{target} .")
+    info(_c("2", "Ouvre-le dans un navigateur ; Fichier > Imprimer > PDF pour l'envoyer à un client."))
+    audit_log("rapport", month)
+
+
+# --------------------------------------------------------------------------
 # Menu et point d'entrée
 # --------------------------------------------------------------------------
 
@@ -2589,6 +3128,14 @@ def menu_sections() -> list[tuple[str, list[tuple[str, callable]]]]:
             ("Statistiques de consommation", cmd_stats),
             ("Alertes téléphone / Discord", cmd_notify),
             ("Quota mensuel par appareil", cmd_quota),
+        ]),
+        ("PRO", [
+            ("Rapport mensuel (HTML / PDF)", cmd_report),
+            ("Journal d'audit des actions", cmd_history),
+            ("Import d'appareils (CSV)", cmd_import_csv),
+            ("Export de tous les profils", cmd_export_profiles),
+            ("Marque blanche", cmd_brand),
+            ("Métriques Prometheus", cmd_metrics),
         ]),
         ("SÉCURITÉ", [
             ("Audit de sécurité /100", cmd_audit),
@@ -2721,6 +3268,16 @@ def main() -> int:
     p.add_argument("ip", nargs="?", metavar="IP")
     p = sub.add_parser("list", help="voir les appareils")
     p.add_argument("--live", action="store_true", help="radar en direct")
+    p.add_argument("--json", action="store_true", help="sortie JSON (scripts, supervision)")
+    p = sub.add_parser("report", help="rapport mensuel HTML")
+    p.add_argument("--month", metavar="AAAA-MM")
+    p = sub.add_parser("history", help="journal d'audit des actions")
+    p.add_argument("-n", type=int, default=30, metavar="N")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("brand", help="marque blanche")
+    p.add_argument("name", nargs="?", metavar="NOM")
+    p = sub.add_parser("import-csv", help="créer des appareils depuis un CSV")
+    p.add_argument("path", nargs="?", metavar="FICHIER")
     p = sub.add_parser("doctor", help="diagnostic")
     p.add_argument("--fix", action="store_true", default=None, help="réparer automatiquement")
     for cmd, helptext in (("top", "radar en direct"), ("audit", "audit de sécurité /100"),
@@ -2729,12 +3286,18 @@ def main() -> int:
                           ("harden", "protection renforcée"), ("backup", "sauvegarder"),
                           ("restore", "restaurer"), ("update", "mettre à jour"),
                           ("uninstall", "désinstaller"), ("export", "archive pour migrer"),
-                          ("mtu", "taille de paquet idéale"), ("agent", "usage interne (minuterie)"),
+                          ("mtu", "taille de paquet idéale"), ("export-profiles", "archive de tous les profils"),
+                          ("metrics", "métriques Prometheus"), ("agent", "usage interne (minuterie)"),
                           ("expire-check", "usage interne")):
         sub.add_parser(cmd, help=helptext)
 
     args = parser.parse_args()
     DRY_RUN = args.dry_run
+    if not DRY_RUN:
+        # Défense en profondeur : commandes système uniquement depuis les dossiers système,
+        # et tout fichier créé est privé par défaut (les droits voulus sont ensuite posés explicitement).
+        os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        os.umask(0o077)
     NO_ANIM = NO_ANIM or args.no_anim
 
     actions = {
@@ -2753,7 +3316,10 @@ def main() -> int:
         "rename": lambda: cmd_rename(args.old, args.new),
         "endpoint": lambda: cmd_endpoint(args.address),
         "unban": lambda: cmd_unban(args.ip),
-        "list": lambda: cmd_list(args.live),
+        "list": lambda: cmd_list(args.live, args.json),
+        "report": lambda: cmd_report(args.month), "history": lambda: cmd_history(args.n, args.json),
+        "brand": lambda: cmd_brand(args.name), "import-csv": lambda: cmd_import_csv(args.path),
+        "export-profiles": cmd_export_profiles, "metrics": cmd_metrics,
         "doctor": lambda: cmd_doctor(args.fix),
         "top": cmd_top, "audit": cmd_audit, "shield": cmd_shield, "speedtest": cmd_speedtest,
         "logs": cmd_logs, "info": cmd_info, "expire-check": cmd_expire_check,
